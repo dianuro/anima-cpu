@@ -112,33 +112,33 @@ jobs:
           SAMPLER: ${{ inputs.sampler }}
           LORA_WEIGHT: ${{ inputs.lora_weight }}
           THREADS: ${{ inputs.threads }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/anima/outputs"
+          run: |
+            set -euo pipefail
+            mkdir -p "$HOME/anima/outputs"
 
-          HELP_TEXT="$(~/anima/bin-lowmem/sd-cli --help 2>&1 || true)"
+            HELP_TEXT="$(~/anima/bin-lowmem/sd-cli --help 2>&1 || true)"
 
-          if echo "$HELP_TEXT" | grep -q -- '--lora-model-dir'; then
-            LORA_ARGS=(--lora-model-dir "$(dirname "$LORA_FILE")")
-            PROMPT_WITH_LORA="${PROMPT}, <lora:$(basename "$LORA_FILE" .safetensors):${LORA_WEIGHT}>"
-          else
-            LORA_ARGS=(--lora "$LORA_FILE")
-            PROMPT_WITH_LORA="${PROMPT}"
-          fi
+            if echo "$HELP_TEXT" | grep -q -- '--lora-model-dir'; then
+              LORA_ARGS=(--lora-model-dir "$(dirname "$LORA_FILE")")
+              PROMPT_WITH_LORA="${PROMPT}, <lora:$(basename "$LORA_FILE" .safetensors):${LORA_WEIGHT}>"
+            else
+              LORA_ARGS=(--lora "$LORA_FILE")
+              PROMPT_WITH_LORA="${PROMPT}"
+            fi
 
-          ~/anima/bin-lowmem/sd-cli \
-            -m "$HOME/anima/anima-q4.gguf" \
-            --llm "$HOME/anima/qwen3-q4.gguf" \
-            --vae "$HOME/anima/vae.safetensors" \
-            --taesd "$HOME/anima/taew.safetensors" \
-            "${LORA_ARGS[@]}" \
-            -p "$PROMPT_WITH_LORA" \
-            -W "$WIDTH" -H "$HEIGHT" \
-            --steps "$STEPS" \
-            --cfg-scale "$CFG_SCALE" \
-            --sampling-method "$SAMPLER" \
-            -t "$THREADS" \
-            -o "$HOME/anima/outputs/generated_image.png"
+            ~/anima/bin-lowmem/sd-cli \
+              -m "$HOME/anima/anima-q4.gguf" \
+              --llm "$HOME/anima/qwen3-q4.gguf" \
+              --vae "$HOME/anima/vae.safetensors" \
+              --taesd "$HOME/anima/taew.safetensors" \
+              "${LORA_ARGS[@]}" \
+              -p "$PROMPT_WITH_LORA" \
+              -W "$WIDTH" -H "$HEIGHT" \
+              --steps "$STEPS" \
+              --cfg-scale "$CFG_SCALE" \
+              --sampling-method "$SAMPLER" \
+              -t "$THREADS" \
+              -o "$HOME/anima/outputs/generated_image.png"
 
       - name: Upload generated image
         uses: actions/upload-artifact@v4
@@ -147,3 +147,6 @@ jobs:
           path: /home/runner/anima/outputs/generated_image.png
           if-no-files-found: error
           retention-days: 7
+
+      - name: Show sd-cli help
+        run: ~/anima/bin-lowmem/sd-cli --help | head -n 100
