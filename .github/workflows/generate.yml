@@ -62,7 +62,7 @@ on:
         description: '种子（留空或 -1 表示随机）'
         required: false
         type: string
-        default: '1518298340'
+        default: '-1'
       threads:
         description: 'CPU 线程数'
         required: false
