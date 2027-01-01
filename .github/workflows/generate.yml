@@ -72,7 +72,7 @@ on:
         description: '高级设置 JSON（留空 steps/hires_steps 时由质量档位决定；也可手动覆盖）'
         required: false
         type: string
-        default: '{"steps":"","sampler":"euler","scheduler":"beta","cfg_scale":1.0,"two_stage":"auto","hires_denoise":0.80,"hires_steps":"","first_stage_scale":0.50,"upscaler":"latent","quality_tags":"masterpiece, best quality, safe","eta":"","flow_shift":"","custom_sigmas":"","cache_mode":"off","extra_args":"alpha=0.6,beta=0.6"}'
+        default: '{"steps":"","sampler":"euler","scheduler":"smoothstep","cfg_scale":1.0,"two_stage":"auto","hires_denoise":0.80,"hires_steps":"","first_stage_scale":0.50,"upscaler":"latent","quality_tags":"masterpiece, best quality, safe","eta":"","flow_shift":"","custom_sigmas":"","cache_mode":"off","extra_args":"alpha=0.6,beta=0.6"}'
 
 jobs:
   generate:
@@ -346,10 +346,10 @@ jobs:
             EXTRA_CLI_ARGS+=(--fast)
           fi
 
-          if has_flag "--schedule"; then
-            EXTRA_CLI_ARGS+=(--schedule "$SCHEDULER")
-          elif has_flag "--scheduler"; then
+          if has_flag "--scheduler"; then
             EXTRA_CLI_ARGS+=(--scheduler "$SCHEDULER")
+          elif has_flag "--schedule"; then
+            EXTRA_CLI_ARGS+=(--schedule "$SCHEDULER")
           fi
 
           if [ -n "$ETA" ] && has_flag "--eta"; then
