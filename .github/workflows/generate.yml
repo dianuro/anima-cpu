@@ -265,11 +265,12 @@ jobs:
             esac
           fi
 
-          # 3. 模型参数（适配 sd-cli：优先 --diffusion-model）
+          # 3. 模型参数（适配 sd-cli：Anima 必须使用 --diffusion-model）
           MODEL_ARGS=()
           if has_flag "--diffusion-model"; then
             MODEL_ARGS+=(--diffusion-model "$HOME/anima/anima-q4.gguf")
           else
+            echo "Warning: --diffusion-model not found in sd-cli help. Falling back to -m."
             MODEL_ARGS+=(-m "$HOME/anima/anima-q4.gguf")
           fi
 
