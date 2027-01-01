@@ -4,25 +4,35 @@ on:
   workflow_dispatch:
     inputs:
       prompt:
-        description: '提示词 (Prompt)，建议保留 atonelia 触发词'
+        description: '提示词 (Prompt)，不需要 LoRA 时不要写 atonelia'
         required: true
         type: string
-        default: 'atonelia, 1girl, solo, anime'
+        default: '1girl, solo, anime'
       negative_prompt:
         description: '负面提示词'
         required: false
         type: string
         default: 'lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, blurry'
       lora_name:
-        description: 'LoRA 文件名（不含 .safetensors）'
+        description: 'LoRA 文件名（不含 .safetensors）；不需要 LoRA 请留空或填 none'
         required: false
         type: string
-        default: 'Atonelia_Anima_v1'
+        default: ''
       lora_weight:
-        description: 'LoRA 权重'
+        description: 'LoRA 权重（不需要 LoRA 可留空或填 0）'
         required: false
         type: string
-        default: '1.0'
+        default: ''
+      use_snapref:
+        description: '是否启用 SnapRef 参考图 (true / false)'
+        required: false
+        type: string
+        default: 'false'
+      reference_image_url:
+        description: '参考图 URL 或仓库内路径（如 reference_images/ref.png）'
+        required: false
+        type: string
+        default: ''
       aspect_ratio:
         description: '比例 (9:16, 2:3, 3:4, 1:1, 4:3, 3:2, 16:9, custom)'
         required: false
@@ -62,17 +72,17 @@ on:
         description: '种子（留空或 -1 表示随机）'
         required: false
         type: string
-        default: '-1'
+        default: '1518298340'
       threads:
         description: 'CPU 线程数'
         required: false
         type: string
         default: '4'
       advanced_config:
-        description: '高级设置 JSON（留空 steps/hires_steps 时由质量档位决定；也可手动覆盖）'
+        description: '高级设置 JSON（留空 steps/hires_steps 时由质量档位决定）'
         required: false
         type: string
-        default: '{"steps":"","sampler":"euler","scheduler":"smoothstep","cfg_scale":1.0,"two_stage":"auto","hires_denoise":0.80,"hires_steps":"","first_stage_scale":0.50,"upscaler":"latent","quality_tags":"masterpiece, best quality, safe","eta":"","flow_shift":"","custom_sigmas":"","cache_mode":"off","extra_args":"alpha=0.6,beta=0.6"}'
+        default: '{"steps":"","sampler":"euler","scheduler":"beta","cfg_scale":1.0,"two_stage":"auto","hires_denoise":0.80,"hires_steps":"","first_stage_scale":0.50,"upscaler":"latent","quality_tags":"masterpiece, best quality, safe","eta":"","flow_shift":"","custom_sigmas":"","cache_mode":"off","extra_args":"alpha=0.6,beta=0.6"}'
 
 jobs:
   generate:
@@ -104,14 +114,24 @@ jobs:
 
       - name: Install anima-cpu
         run: |
-          bash "$HOME/anima-cpu/install.sh"
+          if [ "${{ inputs.use_snapref }}" = "true" ]; then
+            bash "$HOME/anima-cpu/install.sh" --snapref
+          else
+            bash "$HOME/anima-cpu/install.sh"
+          fi
 
       - name: Prepare and convert LoRA
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/anima/loras"
-
           LORA_NAME="${{ inputs.lora_name }}"
+
+          if [ -z "$LORA_NAME" ] || [ "$LORA_NAME" = "none" ] || [ "$LORA_NAME" = "None" ]; then
+            echo "No LoRA requested; skipping download/convert."
+            echo "LORA_FILE=" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          mkdir -p "$HOME/anima/loras"
           LORA_SRC="$HOME/anima/loras/${LORA_NAME}.safetensors"
 
           if [ -f "$GITHUB_WORKSPACE/loras/${LORA_NAME}.safetensors" ]; then
@@ -132,8 +152,32 @@ jobs:
           fi
 
           echo "LORA_FILE=$LORA_FILE" >> "$GITHUB_ENV"
-          echo "LORA_NAME=$LORA_NAME" >> "$GITHUB_ENV"
           echo "Converted LoRA: $LORA_FILE"
+
+      - name: Prepare reference image
+        run: |
+          set -euo pipefail
+          REF_URL="${{ inputs.reference_image_url }}"
+
+          if [ -z "$REF_URL" ]; then
+            echo "No reference image provided."
+            echo "REF_IMAGE_PATH=" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          mkdir -p "$HOME/anima/refs"
+          REF_OUT="$HOME/anima/refs/ref_image.png"
+
+          if [ -f "$REF_URL" ]; then
+            cp "$REF_URL" "$REF_OUT"
+          elif [ -f "$GITHUB_WORKSPACE/$REF_URL" ]; then
+            cp "$GITHUB_WORKSPACE/$REF_URL" "$REF_OUT"
+          else
+            curl -fL --retry 3 -o "$REF_OUT" "$REF_URL"
+          fi
+
+          echo "REF_IMAGE_PATH=$REF_OUT" >> "$GITHUB_ENV"
+          echo "Reference image: $REF_OUT"
 
       - name: Show relevant sd-cli options
         run: |
@@ -141,7 +185,7 @@ jobs:
           echo "=== sd-cli version ==="
           "$SD_CLI" --version || true
           echo "=== relevant options ==="
-          "$SD_CLI" --help 2>&1 | grep -E -- '--diffusion-model|--llm|--vae|--taesd|--lora|--hires|--fast|--schedule|--sigmas|--eta|--flow-shift|--cache|--alpha|--beta|-m,|--model|-W|--width|-H|--height|--steps|--cfg-scale|--sampling-method|-s,|--seed|-t,|--threads' | head -n 120 || true
+          "$SD_CLI" --help 2>&1 | grep -E -- '--diffusion-model|--llm|--vae|--taesd|--lora|--hires|--fast|--scheduler|--schedule|--sigmas|--eta|--flow-shift|--cache|--alpha|--beta|-r,|--ref|--snapref|-m,|--model|-W|--width|-H|--height|--steps|--cfg-scale|--sampling-method|-s,|--seed|-t,|--threads' | head -n 150 || true
 
       - name: Generate images with sd-cli
         env:
@@ -173,7 +217,6 @@ jobs:
             fi
           }
 
-          # 校验并读取高级设置 JSON
           CFG_JSON="${ADVANCED_CONFIG:-}"
           DEFAULT_JSON='{"steps":"","sampler":"euler","scheduler":"beta","cfg_scale":1.0,"two_stage":"auto","hires_denoise":0.80,"hires_steps":"","first_stage_scale":0.50,"upscaler":"latent","quality_tags":"masterpiece, best quality, safe","eta":"","flow_shift":"","custom_sigmas":"","cache_mode":"off","extra_args":"alpha=0.6,beta=0.6"}'
 
@@ -206,7 +249,7 @@ jobs:
           CACHE_MODE="$(get_cfg cache_mode)"
           EXTRA_ARGS="$(get_cfg extra_args)"
 
-          # 1. 解析最终宽高
+          # 1. 解析宽高
           read -r CALC_W CALC_H <<EOF
           $(python3 - <<'PY'
           import os
@@ -265,12 +308,11 @@ jobs:
             esac
           fi
 
-          # 3. 模型参数（适配 sd-cli：Anima 必须使用 --diffusion-model）
+          # 3. 模型参数
           MODEL_ARGS=()
           if has_flag "--diffusion-model"; then
             MODEL_ARGS+=(--diffusion-model "$HOME/anima/anima-q4.gguf")
           else
-            echo "Warning: --diffusion-model not found in sd-cli help. Falling back to -m."
             MODEL_ARGS+=(-m "$HOME/anima/anima-q4.gguf")
           fi
 
@@ -286,7 +328,7 @@ jobs:
             MODEL_ARGS+=(--tae "$HOME/anima/taew.safetensors")
           fi
 
-          # 4. LoRA 参数
+          # 4. LoRA 参数（仅当 LORA_FILE 非空且存在时启用）
           LORA_ARGS=()
           LORA_TAG=""
           if [ -n "${LORA_FILE:-}" ] && [ -f "${LORA_FILE}" ]; then
@@ -294,9 +336,26 @@ jobs:
               LORA_DIR="$(dirname "$LORA_FILE")"
               LORA_BASE="$(basename "$LORA_FILE" .safetensors)"
               LORA_ARGS+=(--lora-model-dir "$LORA_DIR")
-              LORA_TAG=", <lora:${LORA_BASE}:${LORA_WEIGHT}>"
+              if [ -n "${LORA_WEIGHT:-}" ]; then
+                LORA_TAG=", <lora:${LORA_BASE}:${LORA_WEIGHT}>"
+              else
+                LORA_TAG=", <lora:${LORA_BASE}:1.0>"
+              fi
             elif has_flag "--lora"; then
               LORA_ARGS+=(--lora "$LORA_FILE")
+            fi
+          else
+            echo "LoRA not used."
+          fi
+
+          # 5. 参考图参数（SnapRef）
+          REF_ARGS=()
+          if [ -n "${REF_IMAGE_PATH:-}" ] && [ -f "$REF_IMAGE_PATH" ]; then
+            if [ -f "$HOME/anima/snapref_v3.safetensors" ]; then
+              REF_ARGS+=(-r "$REF_IMAGE_PATH" --snapref "$HOME/anima/snapref_v3.safetensors")
+              echo "SnapRef enabled with: $REF_IMAGE_PATH"
+            else
+              echo "Warning: reference image provided, but snapref_v3.safetensors is missing. Run with use_snapref=true."
             fi
           fi
 
@@ -306,7 +365,7 @@ jobs:
           fi
           PROMPT_WITH_LORA="${PROMPT_WITH_LORA}${LORA_TAG}"
 
-          # 5. 两阶段 / 精修参数
+          # 6. 两阶段
           HIRES_ARGS=()
           USE_HIRES=0
           if [ "$MODE" = "fast" ]; then
@@ -339,7 +398,7 @@ jobs:
             fi
           fi
 
-          # 6. 其他高级参数
+          # 7. 其他高级参数（修复：优先 --scheduler，避免 --schedule 报错）
           EXTRA_CLI_ARGS=()
 
           if [ "$MODE" = "fast" ] && has_flag "--fast"; then
@@ -394,7 +453,7 @@ jobs:
             done
           fi
 
-          # 7. 批量生成
+          # 8. 批量生成
           COUNT="$BATCH_COUNT"
           case "$COUNT" in
             ''|*[!0-9]*) COUNT=1 ;;
@@ -417,6 +476,7 @@ jobs:
             "$SD_CLI" \
               "${MODEL_ARGS[@]}" \
               "${LORA_ARGS[@]}" \
+              "${REF_ARGS[@]}" \
               "${HIRES_ARGS[@]}" \
               "${EXTRA_CLI_ARGS[@]}" \
               -p "$PROMPT_WITH_LORA" \
