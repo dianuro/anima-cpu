@@ -4,172 +4,76 @@ on:
   workflow_dispatch:
     inputs:
       prompt:
-        description: '提示词 (Prompt)，建议保留 atonelia 触发词'
+        description: '提示词 (Prompt)'
         required: true
         type: string
         default: 'atonelia, 1girl, solo, anime'
-
       negative_prompt:
         description: '负面提示词'
         required: false
         type: string
         default: 'lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, blurry'
-
-      lora_name:
-        description: 'LoRA 文件名（不含 .safetensors）'
-        required: false
-        type: string
-        default: 'Atonelia_Anima_v1'
-
-      lora_weight:
-        description: 'LoRA 权重'
-        required: false
-        type: string
-        default: '1.0'
-
       aspect_ratio:
         description: '比例 (9:16, 2:3, 3:4, 1:1, 4:3, 3:2, 16:9, custom)'
         required: false
         type: string
         default: '4:3'
-
       size_tier:
         description: '尺寸档位 (small, medium, large, xlarge)'
         required: false
         type: string
         default: 'medium'
-
-      width:
-        description: '宽度（aspect_ratio=custom 时生效）'
-        required: false
-        type: string
-        default: '896'
-
-      height:
-        description: '高度（aspect_ratio=custom 时生效）'
-        required: false
-        type: string
-        default: '672'
-
       mode:
         description: '生成方式 (standard 标准 / fast 高速)'
         required: false
         type: string
         default: 'standard'
-
       quality_tier:
         description: '质量档位 (fast 快速 / fine 精细 / detailed 细致)'
         required: false
         type: string
         default: 'fine'
-
       batch_count:
         description: '张数 (1, 2, 4, 8)'
         required: false
         type: string
         default: '1'
-
       seed:
         description: '种子（留空或 -1 表示随机）'
         required: false
         type: string
         default: '1518298340'
-
-      steps:
-        description: '步数'
+      lora_name:
+        description: 'LoRA 文件名（不含 .safetensors）'
         required: false
         type: string
-        default: '8'
-
-      sampler:
-        description: '采样器'
-        required: false
-        type: string
-        default: 'euler'
-
-      scheduler:
-        description: '调度器 (beta / normal / karras 等)'
-        required: false
-        type: string
-        default: 'beta'
-
-      cfg_scale:
-        description: 'CFG Scale'
+        default: 'Atonelia_Anima_v1'
+      lora_weight:
+        description: 'LoRA 权重'
         required: false
         type: string
         default: '1.0'
-
-      two_stage:
-        description: '两阶段绘制 (auto 自动 / always 始终 / off 关闭)'
-        required: false
-        type: string
-        default: 'auto'
-
-      hires_denoise:
-        description: '精修重绘强度'
-        required: false
-        type: string
-        default: '0.80'
-
-      hires_steps:
-        description: '精修步数'
-        required: false
-        type: string
-        default: '1'
-
-      first_stage_scale:
-        description: '第一阶段比例'
-        required: false
-        type: string
-        default: '0.50'
-
-      upscaler:
-        description: '放大方式 (latent / bilinear 等)'
-        required: false
-        type: string
-        default: 'latent'
-
-      quality_tags:
-        description: '质量标签内容'
-        required: false
-        type: string
-        default: 'masterpiece, best quality, safe'
-
-      eta:
-        description: 'Eta（留空为默认）'
-        required: false
-        type: string
-        default: ''
-
-      flow_shift:
-        description: 'Flow shift（留空为自动）'
-        required: false
-        type: string
-        default: ''
-
-      custom_sigmas:
-        description: '自定义 Sigmas（留空不使用）'
-        required: false
-        type: string
-        default: '1.0, 0.8, 0.5, 0'
-
-      cache_mode:
-        description: '计算缓存 (off / on)'
-        required: false
-        type: string
-        default: 'off'
-
-      extra_args:
-        description: '额外参数（如 alpha=0.6,beta=0.6）'
-        required: false
-        type: string
-        default: 'alpha=0.6,beta=0.6'
-
       threads:
         description: 'CPU 线程数'
         required: false
         type: string
         default: '4'
+      # 高级设置合并为 JSON 字符串
+      advanced_config:
+        description: '高级设置 JSON（可覆盖 steps、sampler、cfg、两阶段、eta 等）'
+        required: false
+        type: string
+        default: '{"steps":8,"sampler":"euler","scheduler":"beta","cfg_scale":1.0,"two_stage":"auto","hires_denoise":0.80,"hires_steps":1,"first_stage_scale":0.50,"upscaler":"latent","quality_tags":"masterpiece, best quality, safe","eta":"","flow_shift":"","custom_sigmas":"1.0, 0.8, 0.5, 0","cache_mode":"off","extra_args":"alpha=0.6,beta=0.6"}'
+      width:
+        description: '自定义宽度（aspect_ratio=custom 时生效）'
+        required: false
+        type: string
+        default: '896'
+      height:
+        description: '自定义高度（aspect_ratio=custom 时生效）'
+        required: false
+        type: string
+        default: '672'
 
 jobs:
   generate:
@@ -196,12 +100,10 @@ jobs:
             anima-cpu-${{ runner.os }}-
 
       - name: Link repository to ~/anima-cpu
-        run: |
-          ln -sfn "$GITHUB_WORKSPACE" "$HOME/anima-cpu"
+        run: ln -sfn "$GITHUB_WORKSPACE" "$HOME/anima-cpu"
 
       - name: Install anima-cpu
-        run: |
-          bash "$HOME/anima-cpu/install.sh"
+        run: bash "$HOME/anima-cpu/install.sh"
 
       - name: Prepare and convert LoRA
         run: |
@@ -222,19 +124,16 @@ jobs:
 
           LORA_FILE="$HOME/anima/loras/converted/${{ inputs.lora_name }}.safetensors"
           test -f "$LORA_FILE"
-
           echo "LORA_FILE=$LORA_FILE" >> "$GITHUB_ENV"
           echo "Converted LoRA: $LORA_FILE"
 
       - name: Show sd-cli help
-        run: |
-          ~/anima/bin-lowmem/sd-cli --help 2>&1 | head -n 200 || true
+        run: ~/anima/bin-lowmem/sd-cli --help 2>&1 | head -n 200 || true
 
       - name: Generate images with sd-cli
         env:
           PROMPT: ${{ inputs.prompt }}
           NEGATIVE_PROMPT: ${{ inputs.negative_prompt }}
-          LORA_WEIGHT: ${{ inputs.lora_weight }}
           ASPECT_RATIO: ${{ inputs.aspect_ratio }}
           SIZE_TIER: ${{ inputs.size_tier }}
           WIDTH: ${{ inputs.width }}
@@ -243,22 +142,9 @@ jobs:
           QUALITY_TIER: ${{ inputs.quality_tier }}
           BATCH_COUNT: ${{ inputs.batch_count }}
           SEED: ${{ inputs.seed }}
-          STEPS: ${{ inputs.steps }}
-          SAMPLER: ${{ inputs.sampler }}
-          SCHEDULER: ${{ inputs.scheduler }}
-          CFG_SCALE: ${{ inputs.cfg_scale }}
-          TWO_STAGE: ${{ inputs.two_stage }}
-          HIRES_DENOISE: ${{ inputs.hires_denoise }}
-          HIRES_STEPS: ${{ inputs.hires_steps }}
-          FIRST_STAGE_SCALE: ${{ inputs.first_stage_scale }}
-          UPSCALER: ${{ inputs.upscaler }}
-          QUALITY_TAGS: ${{ inputs.quality_tags }}
-          ETA: ${{ inputs.eta }}
-          FLOW_SHIFT: ${{ inputs.flow_shift }}
-          CUSTOM_SIGMAS: ${{ inputs.custom_sigmas }}
-          CACHE_MODE: ${{ inputs.cache_mode }}
-          EXTRA_ARGS: ${{ inputs.extra_args }}
+          LORA_WEIGHT: ${{ inputs.lora_weight }}
           THREADS: ${{ inputs.threads }}
+          ADVANCED_CONFIG: ${{ inputs.advanced_config }}
         run: |
           set -euo pipefail
           mkdir -p "$HOME/anima/outputs"
@@ -266,88 +152,73 @@ jobs:
           SD_CLI="$HOME/anima/bin-lowmem/sd-cli"
           HELP_TEXT="$("$SD_CLI" --help 2>&1 || true)"
 
-          has_flag() {
-            echo "$HELP_TEXT" | grep -q -- "$1"
+          has_flag() { echo "$HELP_TEXT" | grep -q -- "$1"; }
+
+          # 解析高级配置 JSON
+          CFG_JSON="$ADVANCED_CONFIG"
+          if ! echo "$CFG_JSON" | python3 -m json.tool >/dev/null 2>&1; then
+            echo "Invalid advanced_config JSON, using defaults"
+            CFG_JSON='{"steps":8,"sampler":"euler","scheduler":"beta","cfg_scale":1.0,"two_stage":"auto","hires_denoise":0.80,"hires_steps":1,"first_stage_scale":0.50,"upscaler":"latent","quality_tags":"masterpiece, best quality, safe","eta":"","flow_shift":"","custom_sigmas":"1.0, 0.8, 0.5, 0","cache_mode":"off","extra_args":"alpha=0.6,beta=0.6"}'
+          fi
+
+          get_cfg() {
+            echo "$CFG_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('$1',''))" 2>/dev/null || echo ""
           }
 
-          # 1. 计算宽高（支持比例/档位预设或自定义）
+          STEPS="$(get_cfg steps)"
+          SAMPLER="$(get_cfg sampler)"
+          SCHEDULER="$(get_cfg scheduler)"
+          CFG_SCALE="$(get_cfg cfg_scale)"
+          TWO_STAGE="$(get_cfg two_stage)"
+          HIRES_DENOISE="$(get_cfg hires_denoise)"
+          HIRES_STEPS="$(get_cfg hires_steps)"
+          FIRST_STAGE_SCALE="$(get_cfg first_stage_scale)"
+          UPSCALER="$(get_cfg upscaler)"
+          QUALITY_TAGS="$(get_cfg quality_tags)"
+          ETA="$(get_cfg eta)"
+          FLOW_SHIFT="$(get_cfg flow_shift)"
+          CUSTOM_SIGMAS="$(get_cfg custom_sigmas)"
+          CACHE_MODE="$(get_cfg cache_mode)"
+          EXTRA_ARGS="$(get_cfg extra_args)"
+
+          # 1. 计算宽高
           read -r CALC_W CALC_H <<EOF
           $(python3 - <<'PY'
-          import os
-
+          import os, math
           ratio = os.environ.get("ASPECT_RATIO", "4:3").strip()
           tier = os.environ.get("SIZE_TIER", "medium").strip().lower()
-
-          presets = {
-              "9:16": (9, 16),
-              "2:3": (2, 3),
-              "3:4": (3, 4),
-              "1:1": (1, 1),
-              "4:3": (4, 3),
-              "3:2": (3, 2),
-              "16:9": (16, 9),
-          }
-
+          presets = {"9:16":(9,16),"2:3":(2,3),"3:4":(3,4),"1:1":(1,1),"4:3":(4,3),"3:2":(3,2),"16:9":(16,9)}
           if ratio == "custom" or ratio not in presets:
-              w = int(os.environ.get("WIDTH", "896"))
-              h = int(os.environ.get("HEIGHT", "672"))
+              w = int(os.environ.get("WIDTH","896")); h = int(os.environ.get("HEIGHT","672"))
           else:
-              rw, rh = presets[ratio]
-              base = {
-                  "small": 512,
-                  "medium": 672,
-                  "large": 896,
-                  "xlarge": 1088,
-              }.get(tier, 672)
-
+              rw,rh = presets[ratio]
+              base = {"small":512,"medium":672,"large":896,"xlarge":1088}.get(tier,672)
               if rw >= rh:
-                  h = base
-                  w = round(base * rw / rh / 64) * 64
+                  h = base; w = round(base * rw / rh / 64) * 64
               else:
-                  w = base
-                  h = round(base * rh / rw / 64) * 64
-
-          print(max(64, w), max(64, h))
+                  w = base; h = round(base * rh / rw / 64) * 64
+          print(max(64,w), max(64,h))
           PY
           )
           EOF
-
           echo "Resolved size: ${CALC_W}x${CALC_H}"
 
-          # 2. 质量档位映射（用户显式覆盖 steps 时以输入为准）
+          # 2. 质量档位映射
           FINAL_STEPS="$STEPS"
           FINAL_HIRES_STEPS="$HIRES_STEPS"
-
           case "$QUALITY_TIER" in
-            fast)
-              [ -z "$STEPS" ] && FINAL_STEPS=4
-              [ -z "$HIRES_STEPS" ] && FINAL_HIRES_STEPS=0
-              ;;
-            fine)
-              [ -z "$STEPS" ] && FINAL_STEPS=8
-              [ -z "$HIRES_STEPS" ] && FINAL_HIRES_STEPS=1
-              ;;
-            detailed)
-              [ -z "$STEPS" ] && FINAL_STEPS=12
-              [ -z "$HIRES_STEPS" ] && FINAL_HIRES_STEPS=2
-              ;;
+            fast) [ -z "$STEPS" ] && FINAL_STEPS=4; [ -z "$HIRES_STEPS" ] && FINAL_HIRES_STEPS=0 ;;
+            fine) [ -z "$STEPS" ] && FINAL_STEPS=8; [ -z "$HIRES_STEPS" ] && FINAL_HIRES_STEPS=1 ;;
+            detailed) [ -z "$STEPS" ] && FINAL_STEPS=12; [ -z "$HIRES_STEPS" ] && FINAL_HIRES_STEPS=2 ;;
           esac
 
           # 3. 两阶段参数
           HIRES_ARGS=()
           case "$TWO_STAGE" in
-            always)
-              HIRES_ARGS+=(--hires)
-              ;;
-            off)
-              ;;
-            auto)
-              if [ "$MODE" != "fast" ] && has_flag "--hires"; then
-                HIRES_ARGS+=(--hires)
-              fi
-              ;;
+            always) HIRES_ARGS+=(--hires) ;;
+            off) ;;
+            auto) [ "$MODE" != "fast" ] && has_flag "--hires" && HIRES_ARGS+=(--hires) ;;
           esac
-
           if [ "${#HIRES_ARGS[@]}" -gt 0 ]; then
             has_flag "--hires-denoise" && HIRES_ARGS+=(--hires-denoise "$HIRES_DENOISE")
             has_flag "--hires-steps" && HIRES_ARGS+=(--hires-steps "$FINAL_HIRES_STEPS")
@@ -357,44 +228,20 @@ jobs:
 
           # 4. 其他高级参数
           EXTRA_CLI_ARGS=()
-
-          if [ "$MODE" = "fast" ] && has_flag "--fast"; then
-            EXTRA_CLI_ARGS+=(--fast)
-          fi
-
-          if has_flag "--schedule"; then
-            EXTRA_CLI_ARGS+=(--schedule "$SCHEDULER")
-          elif has_flag "--scheduler"; then
-            EXTRA_CLI_ARGS+=(--scheduler "$SCHEDULER")
-          fi
-
+          [ "$MODE" = "fast" ] && has_flag "--fast" && EXTRA_CLI_ARGS+=(--fast)
+          has_flag "--schedule" && EXTRA_CLI_ARGS+=(--schedule "$SCHEDULER") || { has_flag "--scheduler" && EXTRA_CLI_ARGS+=(--scheduler "$SCHEDULER"); }
           [ -n "$ETA" ] && has_flag "--eta" && EXTRA_CLI_ARGS+=(--eta "$ETA")
           [ -n "$FLOW_SHIFT" ] && has_flag "--flow-shift" && EXTRA_CLI_ARGS+=(--flow-shift "$FLOW_SHIFT")
-
-          if [ -n "$CUSTOM_SIGMAS" ] && has_flag "--sigmas"; then
-            EXTRA_CLI_ARGS+=(--sigmas "$CUSTOM_SIGMAS")
-          fi
-
-          if [ "$CACHE_MODE" = "on" ]; then
-            has_flag "--cache-mode" && EXTRA_CLI_ARGS+=(--cache-mode on)
-            has_flag "--cache" && EXTRA_CLI_ARGS+=(--cache)
-          fi
-
-          # 处理 alpha=0.6,beta=0.6 这类额外参数
+          [ -n "$CUSTOM_SIGMAS" ] && has_flag "--sigmas" && EXTRA_CLI_ARGS+=(--sigmas "$CUSTOM_SIGMAS")
+          [ "$CACHE_MODE" = "on" ] && { has_flag "--cache-mode" && EXTRA_CLI_ARGS+=(--cache-mode on) || { has_flag "--cache" && EXTRA_CLI_ARGS+=(--cache); }; }
           if [ -n "$EXTRA_ARGS" ]; then
             IFS=',' read -ra KV_PAIRS <<< "$EXTRA_ARGS"
             for kv in "${KV_PAIRS[@]}"; do
-              key="${kv%%=*}"
-              val="${kv#*=}"
-              key="$(echo "$key" | xargs)"
-              val="$(echo "$val" | xargs)"
+              key="${kv%%=*}"; val="${kv#*=}"
+              key="$(echo "$key"|xargs)"; val="$(echo "$val"|xargs)"
               [ -z "$key" ] && continue
-
-              if [ "$key" = "alpha" ] && has_flag "--alpha"; then
-                EXTRA_CLI_ARGS+=(--alpha "$val")
-              elif [ "$key" = "beta" ] && has_flag "--beta"; then
-                EXTRA_CLI_ARGS+=(--beta "$val")
-              fi
+              [ "$key" = "alpha" ] && has_flag "--alpha" && EXTRA_CLI_ARGS+=(--alpha "$val")
+              [ "$key" = "beta" ] && has_flag "--beta" && EXTRA_CLI_ARGS+=(--beta "$val")
             done
           fi
 
@@ -408,13 +255,10 @@ jobs:
             PROMPT_WITH_LORA="${PROMPT}, ${QUALITY_TAGS}"
           fi
 
-          # 6. 循环生成多张
+          # 6. 循环生成
           COUNT="$BATCH_COUNT"
-          case "$COUNT" in
-            ''|*[!0-9]*) COUNT=1 ;;
-          esac
-          [ "$COUNT" -lt 1 ] && COUNT=1
-          [ "$COUNT" -gt 8 ] && COUNT=8
+          case "$COUNT" in ''|*[!0-9]*) COUNT=1 ;; esac
+          [ "$COUNT" -lt 1 ] && COUNT=1; [ "$COUNT" -gt 8 ] && COUNT=8
 
           BASE_SEED="$SEED"
           if [ -z "$BASE_SEED" ] || [ "$BASE_SEED" = "-1" ] || [ "$BASE_SEED" = "random" ]; then
@@ -424,8 +268,7 @@ jobs:
           for ((i=0; i<COUNT; i++)); do
             CUR_SEED=$((BASE_SEED + i))
             OUT_FILE="$HOME/anima/outputs/generated_$((i+1)).png"
-
-            echo "Generating image $((i+1))/$COUNT, seed=$CUR_SEED, size=${CALC_W}x${CALC_H}"
+            echo "Generating $((i+1))/$COUNT, seed=$CUR_SEED, size=${CALC_W}x${CALC_H}"
 
             "$SD_CLI" \
               -m "$HOME/anima/anima-q4.gguf" \
@@ -435,8 +278,7 @@ jobs:
               "${LORA_ARGS[@]}" \
               -p "$PROMPT_WITH_LORA" \
               -n "$NEGATIVE_PROMPT" \
-              -W "$CALC_W" \
-              -H "$CALC_H" \
+              -W "$CALC_W" -H "$CALC_H" \
               --steps "$FINAL_STEPS" \
               --cfg-scale "$CFG_SCALE" \
               --sampling-method "$SAMPLER" \
