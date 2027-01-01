@@ -4,45 +4,45 @@ on:
   workflow_dispatch:
     inputs:
       prompt:
-        description: '绘画提示词 (Prompt)，建议保留 atonelia 触发词'
+        description: "绘画提示词 (Prompt)，建议保留 atonelia 触发词"
         required: true
         type: string
-        default: 'atonelia, 1girl, solo, anime, masterpiece, best quality'
+        default: "atonelia, 1girl, solo, anime, masterpiece, best quality"
       width:
-        description: '宽度 (如 512, 832)'
+        description: "宽度 (如 512, 832)"
         required: false
         type: string
-        default: '512'
+        default: "512"
       height:
-        description: '高度 (如 512, 1216)'
+        description: "高度 (如 512, 1216)"
         required: false
         type: string
-        default: '512'
+        default: "512"
       steps:
-        description: '采样步数 (Steps)'
+        description: "采样步数 (Steps)"
         required: false
         type: string
-        default: '4'
+        default: "4"
       cfg_scale:
-        description: 'CFG Scale'
+        description: "CFG Scale"
         required: false
         type: string
-        default: '1.0'
+        default: "1.0"
       sampler:
-        description: '采样器 (Sampler)'
+        description: "采样器 (Sampler)"
         required: false
         type: string
-        default: 'euler'
+        default: "euler"
       lora_weight:
-        description: 'LoRA 权重'
+        description: "LoRA 权重"
         required: false
         type: string
-        default: '1.0'
+        default: "1.0"
       threads:
-        description: 'CPU 线程数'
+        description: "CPU 线程数"
         required: false
         type: string
-        default: '4'
+        default: "4"
 
 jobs:
   generate:
@@ -91,18 +91,15 @@ jobs:
               "https://huggingface.co/Atonelia/Atonelia-Anima-LoRA/resolve/main/Atonelia_Anima_v1.safetensors?download=true"
           fi
 
-          LORA_FILE=$(python3 "$HOME/anima-cpu/tools/convert_lora.py" --auto \
-            "$HOME/anima/loras/Atonelia_Anima_v1.safetensors" | tail -n 1)
+          python3 "$HOME/anima-cpu/tools/convert_lora.py" --auto \
+            "$HOME/anima/loras/Atonelia_Anima_v1.safetensors"
 
-          if [ -z "${LORA_FILE:-}" ] || [ ! -f "$LORA_FILE" ]; then
-            LORA_FILE="$HOME/anima/loras/converted/Atonelia_Anima_v1.safetensors"
-          fi
-
+          LORA_FILE="$HOME/anima/loras/converted/Atonelia_Anima_v1.safetensors"
           test -f "$LORA_FILE"
           echo "LORA_FILE=$LORA_FILE" >> "$GITHUB_ENV"
           echo "Converted LoRA: $LORA_FILE"
 
-                - name: Generate image with sd-cli
+      - name: Generate image with sd-cli
         env:
           PROMPT: ${{ inputs.prompt }}
           WIDTH: ${{ inputs.width }}
@@ -112,33 +109,34 @@ jobs:
           SAMPLER: ${{ inputs.sampler }}
           LORA_WEIGHT: ${{ inputs.lora_weight }}
           THREADS: ${{ inputs.threads }}
-          run: |
-            set -euo pipefail
-            mkdir -p "$HOME/anima/outputs"
+        run: |
+          set -euo pipefail
 
-            HELP_TEXT="$(~/anima/bin-lowmem/sd-cli --help 2>&1 || true)"
+          mkdir -p "$HOME/anima/outputs"
 
-            if echo "$HELP_TEXT" | grep -q -- '--lora-model-dir'; then
-              LORA_ARGS=(--lora-model-dir "$(dirname "$LORA_FILE")")
-              PROMPT_WITH_LORA="${PROMPT}, <lora:$(basename "$LORA_FILE" .safetensors):${LORA_WEIGHT}>"
-            else
-              LORA_ARGS=(--lora "$LORA_FILE")
-              PROMPT_WITH_LORA="${PROMPT}"
-            fi
+          HELP_TEXT="$(~/anima/bin-lowmem/sd-cli --help 2>&1 || true)"
 
-            ~/anima/bin-lowmem/sd-cli \
-              -m "$HOME/anima/anima-q4.gguf" \
-              --llm "$HOME/anima/qwen3-q4.gguf" \
-              --vae "$HOME/anima/vae.safetensors" \
-              --taesd "$HOME/anima/taew.safetensors" \
-              "${LORA_ARGS[@]}" \
-              -p "$PROMPT_WITH_LORA" \
-              -W "$WIDTH" -H "$HEIGHT" \
-              --steps "$STEPS" \
-              --cfg-scale "$CFG_SCALE" \
-              --sampling-method "$SAMPLER" \
-              -t "$THREADS" \
-              -o "$HOME/anima/outputs/generated_image.png"
+          if echo "$HELP_TEXT" | grep -q -- '--lora-model-dir'; then
+            LORA_ARGS=(--lora-model-dir "$(dirname "$LORA_FILE")")
+            PROMPT_WITH_LORA="${PROMPT}, <lora:$(basename "$LORA_FILE" .safetensors):${LORA_WEIGHT}>"
+          else
+            LORA_ARGS=(--lora "$LORA_FILE")
+            PROMPT_WITH_LORA="${PROMPT}"
+          fi
+
+          ~/anima/bin-lowmem/sd-cli \
+            -m "$HOME/anima/anima-q4.gguf" \
+            --llm "$HOME/anima/qwen3-q4.gguf" \
+            --vae "$HOME/anima/vae.safetensors" \
+            --taesd "$HOME/anima/taew.safetensors" \
+            "${LORA_ARGS[@]}" \
+            -p "$PROMPT_WITH_LORA" \
+            -W "$WIDTH" -H "$HEIGHT" \
+            --steps "$STEPS" \
+            --cfg-scale "$CFG_SCALE" \
+            --sampling-method "$SAMPLER" \
+            -t "$THREADS" \
+            -o "$HOME/anima/outputs/generated_image.png"
 
       - name: Upload generated image
         uses: actions/upload-artifact@v4
