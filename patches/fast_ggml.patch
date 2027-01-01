@@ -1,0 +1,2441 @@
+diff --git a/src/ggml-cpu/CMakeLists.txt b/src/ggml-cpu/CMakeLists.txt
+index 8327c52..8c1184f 100644
+--- a/src/ggml-cpu/CMakeLists.txt
++++ b/src/ggml-cpu/CMakeLists.txt
+@@ -45,6 +45,14 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+         ggml-cpu/tiled/tiled.h
+         ggml-cpu/tiled/tiled-kernel.cpp
+         ggml-cpu/tiled/tiled-kernel.h
++        ggml-cpu/fast/kq-matmul.cpp
++        ggml-cpu/fast/kq-matmul.h
++        ggml-cpu/fast/kq-kernel.h
++        ggml-cpu/fast/dit-block.cpp
++        ggml-cpu/fast/dit-block.h
++        ggml-cpu/fast/conv-block.cpp
++        ggml-cpu/fast/conv-block.h
++        ggml-cpu/fast/threads.h
+         ggml-cpu/ggml-cpu-impl.h
+         ggml-cpu/common.h
+         ggml-cpu/binary-ops.h
+@@ -715,6 +723,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+     endif()
+ 
+     message(STATUS "Adding CPU backend variant ${GGML_CPU_NAME}: ${ARCH_FLAGS} ${ARCH_DEFINITIONS}")
++    # these files say themselves where a multiplication and an addition round together
++    set_source_files_properties(ggml-cpu/fast/kq-matmul.cpp ggml-cpu/fast/dit-block.cpp ggml-cpu/fast/conv-block.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>")
+     target_sources(${GGML_CPU_NAME} PRIVATE ${GGML_CPU_SOURCES})
+     target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
+     target_compile_definitions(${GGML_CPU_NAME} PRIVATE ${ARCH_DEFINITIONS})
+diff --git a/src/ggml-cpu/fast/conv-block.cpp b/src/ggml-cpu/fast/conv-block.cpp
+new file mode 100644
+index 0000000..4dbad49
+--- /dev/null
++++ b/src/ggml-cpu/fast/conv-block.cpp
+@@ -0,0 +1,272 @@
++// See conv-block.h. Compile with -ffp-contract=off: where a multiplication and an addition round together, it is written so.
++
++#include "conv-block.h"
++
++#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__F16C__) && defined(__FMA__)
++
++#include "threads.h"
++#include "ggml-impl.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++
++// ggml-cpu.cpp
++enum ggml_status ggml_backend_cpu_run_custom(ggml_backend_t backend, struct ggml_tensor * output, ggml_custom_op_t callback, void * user_data);
++
++namespace {
++
++constexpr int OCS    = 3;   // output channels at a time
++constexpr int PX     = 32;  // pixels at a time
++constexpr int MARGIN = 16;  // values left of a row, so that the middle column of a kernel reads whole cache lines
++constexpr int ROW    = MARGIN + PX + 16;  // values in a row of a thread's own copy of a piece of the picture; with stride 2
++                                         // a row is two of these: the pixels in even columns, then those in odd ones
++
++// llamafile's kernel keeps 16 sums per result, one for every k mod 16 along the kernel's C * K * K values. These are
++// computed here for 32 pixels x 3 channels at once, four of the 16 sums at a time, so that all stay in registers. Zeros
++// fill up the last group of 16.
++struct sums {
++    __m512 v[4][OCS][2];  // [k mod 16 of one group][output channel][half of the pixels]
++};
++
++inline void quarter(const float * x, const int32_t * off, const float * w, int64_t n, sums & s) {
++    __m512 a[4][OCS][2];
++    for (auto & l : a) for (auto & r : l) r[0] = r[1] = _mm512_setzero_ps();
++    for (int64_t m = 0; m < n; m++, off += 4, w += 4 * OCS) {
++#pragma GCC unroll 4
++        for (int l = 0; l < 4; l++) {
++            const __m512 x0 = _mm512_loadu_ps(x + off[l]), x1 = _mm512_loadu_ps(x + off[l] + 16);
++#pragma GCC unroll 3
++            for (int r = 0; r < OCS; r++) {
++                const __m512 q = _mm512_set1_ps(w[l * OCS + r]);
++                a[l][r][0] = _mm512_fmadd_ps(x0, q, a[l][r][0]);
++                a[l][r][1] = _mm512_fmadd_ps(x1, q, a[l][r][1]);
++            }
++        }
++    }
++    memcpy(&s, a, sizeof(a));
++}
++
++struct plan {
++    const sd_conv_args & a;
++    int64_t W, H, OW, OH, C0, C, OC, N, K, KK;  // C: channels that are not zero; KK: values of the kernel for them
++    int64_t groups, oc_tile;            // groups of output channels; as many as fit in the L2 cache with their kernels
++    int64_t rows, plane, strips, chunks;  // rows a thread takes at a time, with the size of a channel in its copy
++    int     pad, S;
++    size_t  size = 0;
++    float *   w   = nullptr;   // the kernels: [group][quarter][KK / 16][4][OCS]
++    int32_t * off = nullptr;   // where the pixel for a value of the kernel is, from the first one: [quarter][KK / 16][4]
++    std::atomic<int64_t> next_group{0}, next_task{0};
++    fast::barrier        bar;
++
++    template <typename T>
++    T * take(char * mem, size_t count) {
++        T * p = mem ? (T *) (mem + size) : nullptr;
++        size += (count * sizeof(T) + 63) & ~(size_t) 63;
++        return p;
++    }
++
++    plan(const sd_conv_args & args, char * mem) : a(args) {
++        W = a.x->ne[0]; H = a.x->ne[1]; C0 = a.x->ne[2]; N = a.x->ne[3];
++        C  = C0 + (a.more ? a.more->ne[2] : 0);
++        K  = a.kernel->ne[0];
++        OC = a.kernel->ne[3];
++        KK = (C * K * K + 15) / 16 * 16;
++        S       = a.stride;
++        pad     = (int) (K / 2);
++        OW      = a.out->ne[0];
++        OH      = a.out->ne[1];
++        groups  = (OC + OCS - 1) / OCS;
++        oc_tile = std::max<int64_t>(1, std::min<int64_t>(groups, 400 * 1024 / (KK * OCS * 4)));
++        rows    = std::max<int64_t>(4, std::min<int64_t>(24, (320 * 1024 / (C * S * ROW * 4) - 2 * pad) / S));
++        plane   = S * ROW * (S * rows + 2 * pad);
++        strips  = (OW + PX - 1) / PX;
++        chunks  = (OH + rows - 1) / rows;
++        w   = take<float>(mem, groups * KK * OCS);
++        off = take<int32_t>(mem, KK);
++        if (mem) {
++            for (int64_t k = 0; k < KK; k++) {
++                const int64_t c = k / (K * K), y = k % (K * K) / K, x = k % K;
++                // with stride 2 the pixels left and right of column 2 i are number i - 1 and i of the odd ones
++                const int64_t at = S == 1 ? y * ROW + x : y * 2 * ROW + (x == 1 ? 0 : ROW - (x == 0));
++                off[(k % 16 / 4) * (KK / 4) + k / 16 * 4 + k % 4] = c < C ? (int32_t) (c * plane + at) : 0;
++            }
++        }
++    }
++
++    void copy_kernels(int64_t g) {
++        float * o = w + g * KK * OCS;
++        for (int r = 0; r < OCS; r++) {
++            const int64_t oc = std::min<int64_t>(g * OCS + r, OC - 1);
++            const ggml_fp16_t * s = (const ggml_fp16_t *) ((const char *) a.kernel->data + oc * a.kernel->nb[3]);
++            alignas(64) float t[16];
++            for (int64_t m = 0; m < KK / 16; m++) {
++                const int64_t left = C * K * K - 16 * m;
++                _mm512_store_ps(t, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(left >= 16 ? 0xffff : (__mmask16) ((1u << left) - 1), s + 16 * m)));
++                for (int k = 0; k < 16; k++) o[((k / 4) * (KK / 16) * 4 + m * 4 + k % 4) * OCS + r] = t[k];
++            }
++        }
++    }
++
++    // The pixels [x0 - pad, x0 + PX + pad) of the rows [y0 - pad, y1 + pad) of all channels, rounded to F16 as ggml does
++    // it, with zeros around the picture
++    void copy_piece(int64_t n, int64_t x0, int64_t y0, int64_t y1, float * o) const {
++        const int64_t   from = x0 - pad, first = std::max<int64_t>(0, -from), left = W - from;
++        const auto      mask = [&](int64_t at) {  // which of the 16 pixels from `from + at` are inside
++            const int64_t lo = std::max<int64_t>(0, first - at), hi = std::min<int64_t>(16, left - at);
++            return hi <= lo ? (__mmask16) 0 : (__mmask16) (((1u << hi) - 1) & ~((1u << lo) - 1));
++        };
++        const __mmask16 m[3] = {mask(0), mask(16), mask(32)};
++        for (int64_t c = 0; c < C; c++, o += plane) {
++            const ggml_tensor * t = c < C0 ? a.x : a.more;
++            const char * s = (const char *) t->data + n * t->nb[3] + (c < C0 ? c : c - C0) * t->nb[2];
++            float *      d = o + MARGIN - pad;
++            for (int64_t y = y0 - pad; y < y1 + pad; y++, d += ROW) {
++                const bool    in = y >= 0 && y < H;
++                const float * r  = (const float *) (s + y * (int64_t) t->nb[1]) + from;
++                for (int z = 0; z < 3; z++) {
++                    const __m512 v = in ? _mm512_maskz_loadu_ps(m[z], r + 16 * z) : _mm512_setzero_ps();
++                    _mm512_storeu_ps(d + 16 * z, _mm512_cvtph_ps(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT)));
++                }
++            }
++        }
++    }
++
++    // The same for stride 2: rows from 2 y0 - 1 to 2 y1 - 1, and columns from 2 x0 - 1 to 2 (x0 + PX) - 1
++    void copy_piece_2(int64_t n, int64_t x0, int64_t y0, int64_t y1, float * o) const {
++        alignas(64) static const int32_t even[16] = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30};
++        alignas(64) static const int32_t odd[16]  = {1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31};
++        const __m512i i0 = _mm512_load_si512(even), i1 = _mm512_load_si512(odd);
++        const auto    half = [](__m512 v) { return _mm512_cvtph_ps(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT)); };
++        __mmask16     m[4];
++        for (int z = 0; z < 4; z++) {
++            const int64_t left = W - 2 * x0 - 16 * z;
++            m[z] = left >= 16 ? 0xffff : left <= 0 ? 0 : (__mmask16) ((1u << left) - 1);
++        }
++        for (int64_t c = 0; c < C; c++, o += plane) {
++            const ggml_tensor * t = c < C0 ? a.x : a.more;
++            const char * s = (const char *) t->data + n * t->nb[3] + (c < C0 ? c : c - C0) * t->nb[2];
++            float *      d = o + MARGIN;
++            for (int64_t y = 2 * y0 - 1; y < 2 * y1; y++, d += 2 * ROW) {
++                const bool    in = y >= 0 && y < H;
++                const float * r  = (const float *) (s + y * (int64_t) t->nb[1]) + 2 * x0;
++                for (int z = 0; z < 2; z++) {
++                    const __m512 u = in ? _mm512_maskz_loadu_ps(m[2 * z], r + 32 * z) : _mm512_setzero_ps();
++                    const __m512 v = in ? _mm512_maskz_loadu_ps(m[2 * z + 1], r + 32 * z + 16) : _mm512_setzero_ps();
++                    _mm512_storeu_ps(d + 16 * z, half(_mm512_permutex2var_ps(u, i0, v)));
++                    _mm512_storeu_ps(d + ROW + 16 * z, half(_mm512_permutex2var_ps(u, i1, v)));
++                }
++                d[ROW - 1] = in && x0 ? _mm512_cvtss_f32(half(_mm512_set1_ps(r[-1]))) : 0.0f;
++            }
++        }
++    }
++
++    // 32 pixels of a row x 3 output channels; x: where the kernel starts in the copy
++    void pixels(const float * x, int64_t n, int64_t g, int64_t y, int64_t x0) const {
++        const float * q  = w + g * KK * OCS;
++        const int64_t kq = KK / 4;  // values of a quarter
++        sums s[4];
++        for (int k = 0; k < 4; k++) quarter(x, off + k * kq, q + k * kq * OCS, KK / 16, s[k]);
++        const int cols = (int) std::min<int64_t>(PX, OW - x0);
++        for (int r = 0; r < OCS && g * OCS + r < OC; r++) {
++            const int64_t oc = g * OCS + r;
++            const __m512  b  = _mm512_set1_ps(a.bias ? ((const float *) a.bias->data)[oc] : 0.0f);
++            float *       o  = (float *) ((char *) a.out->data + n * a.out->nb[3] + oc * a.out->nb[2] + y * a.out->nb[1]) + x0;
++            const float * k  = a.skip ? (const float *) ((const char *) a.skip->data + n * a.skip->nb[3] + oc * a.skip->nb[2] + y * a.skip->nb[1]) + x0 : nullptr;
++            for (int z = 0; z < 2 && 16 * z < cols; z++) {
++                // the 16 sums are added up in the order of _mm512_reduce_add_ps: k + 8 to k, then 4 to 0, 2 to 0, 1 to 0
++                __m512 t[4];
++                for (int l = 0; l < 4; l++) {
++                    t[l] = _mm512_add_ps(_mm512_add_ps(s[3].v[l][r][z], s[1].v[l][r][z]), _mm512_add_ps(s[2].v[l][r][z], s[0].v[l][r][z]));
++                }
++                __m512 v = _mm512_add_ps(_mm512_add_ps(t[0], t[2]), _mm512_add_ps(t[1], t[3]));
++                const __mmask16 m = cols - 16 * z >= 16 ? 0xffff : (__mmask16) ((1u << (cols - 16 * z)) - 1);
++                if (a.bias) v = _mm512_add_ps(v, b);
++                if (k) v = _mm512_add_ps(v, _mm512_maskz_loadu_ps(m, k + 16 * z));
++                if (a.relu) v = _mm512_max_ps(v, _mm512_setzero_ps());
++                _mm512_mask_storeu_ps(o + 16 * z, m, v);
++            }
++        }
++    }
++
++    void thread(int, int nth) {
++        for (int64_t i; (i = next_group.fetch_add(1, std::memory_order_relaxed)) < groups;) copy_kernels(i);
++        bar.wait(nth);
++        float * piece = (float *) fast::scratch<plan>(sizeof(float) * C * plane + 64);
++        for (int64_t i; (i = next_task.fetch_add(1, std::memory_order_relaxed)) < N * strips * chunks;) {
++            const int64_t n = i / (strips * chunks), x0 = i / chunks % strips * PX, y0 = i % chunks * rows, y1 = std::min(OH, y0 + rows);
++            S == 1 ? copy_piece(n, x0, y0, y1, piece) : copy_piece_2(n, x0, y0, y1, piece);
++            const float * start = piece + MARGIN - (S == 1 ? pad : 0);
++            for (int64_t t = 0; t < groups; t += oc_tile) {
++                for (int64_t y = y0; y < y1; y++) {
++                    for (int64_t g = t; g < std::min(groups, t + oc_tile); g++) pixels(start + (y - y0) * S * S * ROW, n, g, y, x0);
++                }
++            }
++        }
++    }
++};
++
++bool f32(const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float); }
++
++bool available() {
++    static const bool on = [] {
++        const char * e = std::getenv("SD_FAST_CONV");
++        return !(e && !strcmp(e, "0"));
++    }();
++    return on;
++}
++
++bool supports(const sd_conv_args * a) {
++    const ggml_tensor * k = a->kernel;
++    if (!a->x || !a->out || !k || !f32(a->x) || !f32(a->out) || k->type != GGML_TYPE_F16 || !ggml_is_contiguous(k)) return false;
++    const int64_t C1 = a->more ? a->more->ne[2] : 0, C = a->x->ne[2] + C1, OC = k->ne[3], px = a->out->ne[0] * a->out->ne[1] * a->out->ne[3];
++    if (k->ne[0] != k->ne[1] || (k->ne[0] != 1 && k->ne[0] != 3) || k->ne[2] != C + a->zeros) return false;
++    if (a->stride != 1 && (a->stride != 2 || k->ne[0] != 3)) return false;
++    // the shapes for which ggml takes llamafile's kernel
++    if (px % 4 || OC < 2) return false;
++    if (a->out->ne[0] != (a->x->ne[0] + a->stride - 1) / a->stride || a->out->ne[1] != (a->x->ne[1] + a->stride - 1) / a->stride || a->out->ne[2] != OC ||
++        a->out->ne[3] != a->x->ne[3]) {
++        return false;
++    }
++    if (a->more && (!f32(a->more) || a->more->ne[0] != a->x->ne[0] || a->more->ne[1] != a->x->ne[1] || a->more->ne[3] != a->x->ne[3])) return false;
++    if (a->bias && (!f32(a->bias) || ggml_nelements(a->bias) != OC || !ggml_is_contiguous(a->bias))) return false;
++    return !a->skip || (f32(a->skip) && ggml_are_same_shape(a->skip, a->out));
++}
++
++size_t workspace_size(const sd_conv_args * a) { return plan(*a, nullptr).size + 64; }
++
++ggml_status run(ggml_backend_t backend, const sd_conv_args * a, void * workspace) {
++    sd_conv_args b = *a;
++    // The result may lie where one of the inputs is. skip is read together with the result it belongs to, so it may even be
++    // the same tensor; the others are read around it and need a copy.
++    std::unique_ptr<char[]> copy[3];
++    ggml_tensor             moved[3];
++    int                     n = 0;
++    for (const ggml_tensor ** t : {&b.x, &b.more, &b.skip}) {
++        if (!*t) continue;
++        const char * s = (const char *) (*t)->data, * o = (const char *) a->out->data;
++        if (s < o + ggml_nbytes(a->out) && o < s + ggml_nbytes(*t) && !(t == &b.skip && s == o)) {
++            copy[n].reset(new char[ggml_nbytes(*t)]);
++            memcpy(copy[n].get(), s, ggml_nbytes(*t));
++            moved[n]      = **t;
++            moved[n].data = copy[n].get();
++            *t            = &moved[n++];
++        }
++    }
++    plan p(b, (char *) (((uintptr_t) workspace + 63) & ~(uintptr_t) 63));
++    return ggml_backend_cpu_run_custom(backend, a->out, [](ggml_tensor *, int ith, int nth, void * d) { ((plan *) d)->thread(ith, nth); }, &p);
++}
++
++}  // namespace
++
++const struct sd_conv_block_api * sd_conv_block_get_api(void) {
++    static const sd_conv_block_api api = {available, supports, workspace_size, run};
++    return &api;
++}
++
++#else
++
++const struct sd_conv_block_api * sd_conv_block_get_api(void) { return nullptr; }
++
++#endif
+diff --git a/src/ggml-cpu/fast/conv-block.h b/src/ggml-cpu/fast/conv-block.h
+new file mode 100644
+index 0000000..234dd3a
+--- /dev/null
++++ b/src/ggml-cpu/fast/conv-block.h
+@@ -0,0 +1,46 @@
++// A 2D convolution of an autoencoder as one operation: joining the previous frame to the channels, the convolution itself,
++// bias, residual connection and ReLU.
++//
++// ggml turns every convolution into a matrix (nine copies of the picture for a 3x3 kernel) and multiplies that. Here the
++// kernel runs over the picture where it is. The sums are formed in the order of llamafile's F16 kernel, so the results
++// are the same to the last bit. Channels of zeros, which stand for the frame before the first one, are left out: they
++// add nothing.
++#pragma once
++
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define SD_CONV_BLOCK_API "sd_conv_block_v1"
++
++struct sd_conv_args {
++    const struct ggml_tensor * x;      // F32 [W, H, C, N]
++    const struct ggml_tensor * more;   // F32 [W, H, C', N]: further channels, or null
++    int64_t                    zeros;  // further channels that are all zero
++    const struct ggml_tensor * kernel;  // F16 [K, K, C + C' + zeros, OC], K = 1 or 3; the picture is padded by K / 2
++    int                        stride;  // 1, or 2 with K = 3
++    const struct ggml_tensor * bias;   // F32, OC values, or null
++    const struct ggml_tensor * skip;   // F32 like out: added to the result, or null
++    bool                       relu;
++    struct ggml_tensor *       out;    // F32 [W / stride, H / stride (rounded up), OC, N]; may be x or skip itself
++};
++
++struct sd_conv_block_api {
++    bool (*available)(void);  // false when SD_FAST_CONV=0
++    bool (*supports)(const struct sd_conv_args * args);
++    size_t (*workspace_size)(const struct sd_conv_args * args);
++    enum ggml_status (*run)(ggml_backend_t backend, const struct sd_conv_args * args, void * workspace);
++};
++
++const struct sd_conv_block_api * sd_conv_block_get_api(void);  // null when this CPU has no AVX-512
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/ggml-cpu/fast/dit-block.cpp b/src/ggml-cpu/fast/dit-block.cpp
+new file mode 100644
+index 0000000..b423c77
+--- /dev/null
++++ b/src/ggml-cpu/fast/dit-block.cpp
+@@ -0,0 +1,1078 @@
++// See dit-block.h. Compile with -ffp-contract=off (see kq-kernel.h).
++
++#include "dit-block.h"
++
++#include "kq-kernel.h"
++#include "threads.h"
++
++#if defined(SD_FAST_KQ) && defined(__AVX512BF16__) && defined(__F16C__) && defined(__FMA__)
++
++#include "../common.h"
++#include "../ggml-cpu-impl.h"
++#include "../quants.h"
++#include "../simd-mappings.h"
++#include "../vec.h"
++#include "ggml-backend-impl.h"
++#include "ggml-cpu.h"
++#include "ggml-impl.h"
++
++#include "../simd-gemm.h"
++
++#include <cmath>
++#include <cstdlib>
++#include <memory>
++
++// ggml-cpu.cpp
++enum ggml_status ggml_backend_cpu_run_custom(ggml_backend_t backend, struct ggml_tensor * output, ggml_custom_op_t callback, void * user_data);
++
++using namespace kq;
++
++namespace {
++
++constexpr int DH     = 128;  // values per head
++constexpr int QT     = 64;   // rows of queries, and columns of keys, that attention takes at a time (as ggml_fa_tile_config)
++constexpr int O_ROWS = 48;   // rows of an output projection that a thread takes at a time
++
++static_assert(ggml_fa_tile_config::Q == QT && ggml_fa_tile_config::KV == QT, "the rounding of attention depends on the tiles");
++
++// ---------------------------------------------------------------- small tools
++
++using fast::barrier;
++
++template <int ID> struct purpose {};
++template <int ID> char * scratch(size_t bytes) { return fast::scratch<purpose<ID>>(bytes); }
++
++inline int64_t up(int64_t n, int64_t to) { return (n + to - 1) / to * to; }
++
++// The tiles of the right-hand side, cut into parts for the threads, and rows (or other steps) to do for every part
++struct work {
++    int       tiles = 0, parts = 1;
++    int64_t   steps = 0;
++    counter * next  = nullptr;
++
++    int begin(int p) const { return (int) ((int64_t) p * tiles / parts); }
++
++    // f(part, step) for all of them: a thread starts with its own part, then helps with the others
++    template <typename F>
++    void run(int ith, int nth, F && f) const {
++        const int first = (int) ((int64_t) ith * parts / nth);
++        for (int k = 0; k < parts; k++) {
++            const int p = (first + k) % parts;
++            for (;;) {
++                const int64_t s = next[p].next.fetch_add(1, std::memory_order_relaxed);
++                if (s >= steps) break;
++                f(p, s);
++            }
++        }
++    }
++};
++
++int parts_for(int tiles, int64_t steps) {
++    // as many columns as fit in the L2 cache, fewer when that would leave too few pieces to share out
++    int parts = std::max(1, (tiles + PART_TILES / 2) / PART_TILES);
++    while (parts * steps < 400 && tiles / (parts + 1) >= 3) parts++;
++    return parts;
++}
++
++// ---------------------------------------------------------------- LoRA
++//
++// ggml multiplies these small matrices with llamafile's kernels, which keep 16 sums per result: value k of a row goes to
++// sum k mod 16 (F32, F16: one fused multiplication and addition each), or for BF16 weights pair k of two values. Then
++// the 16 are added up in the order of _mm512_reduce_add_ps. The same happens here, for many results at once. Q8_0 has 8
++// sums, each of the products of four neighbours in every block of 32 values.
++
++constexpr int MAX_RANK = 128;
++
++inline const char * row_of(const ggml_tensor * t, int64_t r) { return (const char *) t->data + r * t->nb[1]; }
++
++template <ggml_type T>
++inline __m512 lora_step(__m512 acc, __m512 x, const char * w, int64_t i) {
++    if constexpr (T == GGML_TYPE_F32) {
++        return _mm512_fmadd_ps(x, _mm512_loadu_ps((const float *) w + i), acc);
++    } else if constexpr (T == GGML_TYPE_F16) {
++        return _mm512_fmadd_ps(x, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) ((const uint16_t *) w + i))), acc);
++    } else {
++        return _mm512_dpbf16_ps(acc, (__m512bh) _mm512_loadu_si512((const uint16_t *) w + i), (__m512bh) _mm512_castps_si512(x));
++    }
++}
++
++// Adds the values [k0, k0 + n) of one column x to the 16 sums of every rank of down * x
++template <ggml_type T>
++void lora_down_rows(const ggml_tensor * down, const float * x, int64_t k0, int64_t n, __m512 * acc) {
++    constexpr int64_t STEP = T == GGML_TYPE_BF16 ? 32 : 16;
++    alignas(64) ggml_bf16_t b[T == GGML_TYPE_BF16 ? 8192 : 1];
++    if constexpr (T == GGML_TYPE_BF16) ggml_cpu_fp32_to_bf16(x, b, n);
++    const auto at = [&](int64_t i) {
++        if constexpr (T == GGML_TYPE_BF16) return _mm512_castsi512_ps(_mm512_load_si512(b + i));
++        else return _mm512_loadu_ps(x + i);
++    };
++    const int64_t rank = down->ne[1];
++    for (int64_t r = 0; r < rank; r += 4) {  // the rank is a multiple of 4
++        const char * w0 = row_of(down, r) + k0 * ggml_type_size(T), * w1 = w0 + down->nb[1], * w2 = w1 + down->nb[1], * w3 = w2 + down->nb[1];
++        __m512 a0 = acc[r], a1 = acc[r + 1], a2 = acc[r + 2], a3 = acc[r + 3];
++        for (int64_t i = 0; i < n; i += STEP) {
++            const __m512 v = at(i);
++            a0 = lora_step<T>(a0, v, w0, i);
++            a1 = lora_step<T>(a1, v, w1, i);
++            a2 = lora_step<T>(a2, v, w2, i);
++            a3 = lora_step<T>(a3, v, w3, i);
++        }
++        acc[r] = a0; acc[r + 1] = a1; acc[r + 2] = a2; acc[r + 3] = a3;
++    }
++}
++
++inline float factor(const block_q8_0 & b) { return GGML_CPU_FP16_TO_FP32(b.d); }
++
++// The same for Q8_0: the sums of ranks r and r + 1 (r even) share acc[r]
++void lora_down_q8(const ggml_tensor * down, const float * x, int64_t k0, int64_t n, __m512 * acc) {
++    alignas(64) static const int32_t twice[2][16] = {{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1}, {2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3}};
++    const __m512i d01 = _mm512_load_si512(twice[0]), d23 = _mm512_load_si512(twice[1]);
++    struct {
++        __m512i   size;  // the values without their signs, for two ranks
++        __mmask64 minus;
++        float     d;
++    } c[8192 / QK8_0];
++    const int  nb = (int) (n / QK8_0);
++    block_q8_0 q[8192 / QK8_0];
++    quantize_row_q8_0(x, q, n);
++    for (int l = 0; l < nb; l++) {
++        const __m512i v = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) q[l].qs));
++        c[l].size  = _mm512_abs_epi8(v);
++        c[l].minus = _mm512_movepi8_mask(v);
++        c[l].d     = factor(q[l]);
++    }
++    const auto two = [](const block_q8_0 & a, const block_q8_0 & b) {
++        return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) a.qs)), _mm256_loadu_si256((const __m256i *) b.qs), 1);
++    };
++    const int64_t rank = down->ne[1];
++    for (int64_t r = 0; r < rank; r += 4) {
++        const block_q8_0 * w0 = (const block_q8_0 *) row_of(down, r) + k0 / QK8_0, * w1 = (const block_q8_0 *) row_of(down, r + 1) + k0 / QK8_0,
++                         * w2 = (const block_q8_0 *) row_of(down, r + 2) + k0 / QK8_0, * w3 = (const block_q8_0 *) row_of(down, r + 3) + k0 / QK8_0;
++        __m512 a0 = acc[r], a2 = acc[r + 2];
++        for (int l = 0; l < nb; l++) {
++            const __m128i h = _mm_insert_epi16(_mm_insert_epi16(_mm_insert_epi16(_mm_cvtsi32_si128(w0[l].d), w1[l].d, 1), w2[l].d, 2), w3[l].d, 3);
++            const __m512  d = _mm512_mul_ps(_mm512_castps128_ps512(_mm_cvtph_ps(h)), _mm512_set1_ps(c[l].d));
++            __m512i       v0 = two(w0[l], w1[l]), v2 = two(w2[l], w3[l]);
++            v0 = _mm512_mask_sub_epi8(v0, c[l].minus, _mm512_setzero_si512(), v0);
++            v2 = _mm512_mask_sub_epi8(v2, c[l].minus, _mm512_setzero_si512(), v2);
++            a0 = _mm512_fmadd_ps(_mm512_permutexvar_ps(d01, d), _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(_mm512_setzero_si512(), c[l].size, v0)), a0);
++            a2 = _mm512_fmadd_ps(_mm512_permutexvar_ps(d23, d), _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(_mm512_setzero_si512(), c[l].size, v2)), a2);
++        }
++        acc[r]     = a0;
++        acc[r + 2] = a2;
++    }
++}
++
++inline float sum8(__m256 x) {
++    __m128 y = _mm_add_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x));
++    y = _mm_add_ps(y, _mm_movehl_ps(y, y));
++    return _mm_cvtss_f32(_mm_add_ss(y, _mm_movehdup_ps(y)));
++}
++
++inline void lora_down_add(const sd_dit_lora & l, const float * x, int64_t k0, int64_t n, __m512 * acc) {
++    switch (l.down->type) {
++        case GGML_TYPE_Q8_0: lora_down_q8(l.down, x, k0, n, acc); break;
++        case GGML_TYPE_F32:  lora_down_rows<GGML_TYPE_F32>(l.down, x, k0, n, acc); break;
++        case GGML_TYPE_F16:  lora_down_rows<GGML_TYPE_F16>(l.down, x, k0, n, acc); break;
++        default:             lora_down_rows<GGML_TYPE_BF16>(l.down, x, k0, n, acc); break;
++    }
++}
++
++// The down-projected columns of all LoRAs of a layer: [LoRA][tile][rank][column]; for a BF16 up matrix pairs of ranks
++// share 32 bits: [LoRA][tile][pair][column]; for a Q8_0 one every 32 ranks become 9 rows: their factor, then four ranks
++// (+128) in 32 bits
++struct lora_out {
++    float * data[SD_DIT_MAX_LORA] = {};
++    float * at(int l, const sd_dit_linear & L, int64_t tile) const { return data[l] + tile * L.lora[l].down->ne[1] * NC; }
++
++    // the sums of column c are complete
++    void put(int l, const sd_dit_linear & L, int64_t tile, int c, const __m512 * acc) const {
++        const int64_t rank = L.lora[l].down->ne[1];
++        float *       o    = at(l, L, tile) + c;
++        alignas(64) float v[MAX_RANK];
++        if (L.lora[l].down->type == GGML_TYPE_Q8_0) {
++            for (int64_t r = 0; r < rank; r += 2) {
++                v[r]     = sum8(_mm512_castps512_ps256(acc[r]));
++                v[r + 1] = sum8(_mm512_extractf32x8_ps(acc[r], 1));
++            }
++        } else {
++            for (int64_t r = 0; r < rank; r++) v[r] = _mm512_reduce_add_ps(acc[r]);
++        }
++        if (L.lora[l].up->type == GGML_TYPE_Q8_0) {
++            block_q8_0 q[MAX_RANK / QK8_0];
++            quantize_row_q8_0(v, q, rank);
++            for (int64_t k = 0; k < rank / QK8_0; k++) {
++                o[k * 9 * NC] = factor(q[k]);
++                for (int g = 0; g < 8; g++) {
++                    uint32_t four;
++                    memcpy(&four, q[k].qs + 4 * g, 4);
++                    four ^= 0x80808080u;
++                    memcpy(o + (k * 9 + g + 1) * NC, &four, 4);
++                }
++            }
++        } else if (L.lora[l].up->type == GGML_TYPE_BF16) {
++            alignas(64) ggml_bf16_t b[MAX_RANK];
++            ggml_cpu_fp32_to_bf16(v, b, rank);
++            for (int64_t r = 0; r < rank; r += 2) memcpy(o + r / 2 * NC, b + r, 4);
++        } else {
++            for (int64_t r = 0; r < rank; r++) o[r * NC] = v[r];
++        }
++    }
++};
++
++// One row of a Q8_0 up matrix x 16 columns
++inline __m512 lora_up_q8(const block_q8_0 * u, const float * d, int blocks) {
++    const __m512i x80 = _mm512_set1_epi8((char) 0x80);
++    __m512        p[8];
++    for (auto & v : p) v = _mm512_setzero_ps();
++    for (int k = 0; k < blocks; k++, d += 9 * NC) {
++        const __m512 f = _mm512_mul_ps(_mm512_set1_ps(factor(u[k])), _mm512_load_ps(d));
++        for (int g = 0; g < 8; g++) {
++            int32_t four;
++            memcpy(&four, u[k].qs + 4 * g, 4);
++            const __m512i w = _mm512_set1_epi32(four);
++            const __m512i s = _mm512_sub_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_load_si512(d + (g + 1) * NC), w), _mm512_dpbusd_epi32(_mm512_setzero_si512(), x80, w));
++            p[g] = _mm512_fmadd_ps(f, _mm512_cvtepi32_ps(s), p[g]);
++        }
++    }
++    for (int g = 0; g < 4; g++) p[g] = _mm512_add_ps(p[g + 4], p[g]);
++    return _mm512_add_ps(_mm512_add_ps(p[0], p[2]), _mm512_add_ps(p[1], p[3]));
++}
++
++// F += scale * (up * down) for the rows [r0, r0 + n) and 16 columns of a tile
++void lora_up_add(const sd_dit_linear & L, const lora_out & D, int64_t tile, int half, int64_t r0, int n, float * F /* rows NC apart */) {
++    for (int l = 0; l < L.n_lora; l++) {
++        const sd_dit_lora & a    = L.lora[l];
++        const int           rank = (int) a.up->ne[0];
++        const float *       d    = D.at(l, L, tile) + 16 * half;
++        const __m512        s    = _mm512_set1_ps(a.scale);
++        alignas(64) float   row[MAX_RANK];
++        for (int r = 0; r < n; r++) {
++            const char * u = row_of(a.up, r0 + r);
++            float *      f = F + r * NC;
++            if (a.up->type == GGML_TYPE_Q8_0) {
++                _mm512_store_ps(f, _mm512_add_ps(_mm512_load_ps(f), _mm512_mul_ps(lora_up_q8((const block_q8_0 *) u, d, rank / QK8_0), s)));
++                continue;
++            }
++            __m512 p[16];
++            for (auto & v : p) v = _mm512_setzero_ps();
++            if (a.up->type == GGML_TYPE_BF16) {
++                for (int k = 0; k < rank / 2; k++) {
++                    p[k % 16] = _mm512_dpbf16_ps(p[k % 16], (__m512bh) _mm512_set1_epi32(((const int32_t *) u)[k]), (__m512bh) _mm512_load_si512(d + k * NC));
++                }
++            } else {
++                const float * w = (const float *) u;
++                if (a.up->type == GGML_TYPE_F16) {
++                    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) u, row, rank);
++                    w = row;
++                }
++                for (int k = 0; k < rank; k++) p[k % 16] = _mm512_fmadd_ps(_mm512_set1_ps(w[k]), _mm512_load_ps(d + k * NC), p[k % 16]);
++            }
++            for (int k = 0; k < 8; k++) p[k] = _mm512_add_ps(p[k + 8], p[k]);
++            for (int k = 0; k < 4; k++) p[k] = _mm512_add_ps(p[k + 4], p[k]);
++            const __m512 t = _mm512_add_ps(_mm512_add_ps(p[0], p[2]), _mm512_add_ps(p[1], p[3]));
++            _mm512_store_ps(f, _mm512_add_ps(_mm512_load_ps(f), _mm512_mul_ps(t, s)));
++        }
++    }
++}
++
++// ---------------------------------------------------------------- normalization and modulation
++
++// Up to 16 rows of x: norm(x) * (1 + scale) + shift, rounded as NORM and the modulation do it one after the other
++void norm_modulate(const float * const * x, int n, int64_t D, float eps, const float * scale, const float * shift, float * out /* [16][D] */) {
++    __m512d s0 = _mm512_setzero_pd(), s1 = s0;  // ggml_vec_sum_f32: one double per row, added up from left to right
++    for (int64_t i = 0; i < D; i += 16) {
++        __m512i v[16];
++        for (int r = 0; r < 16; r++) v[r] = r < n ? _mm512_loadu_si512(x[r] + i) : _mm512_setzero_si512();
++        transpose16(v);
++        for (int k = 0; k < 16; k++) {
++            const __m512 f = _mm512_castsi512_ps(v[k]);
++            s0 = _mm512_add_pd(s0, _mm512_cvtps_pd(_mm512_castps512_ps256(f)));
++            s1 = _mm512_add_pd(s1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(f, 1)));
++        }
++    }
++    alignas(64) float sum[16];
++    _mm256_store_ps(sum, _mm512_cvtpd_ps(s0));
++    _mm256_store_ps(sum + 8, _mm512_cvtpd_ps(s1));
++    for (int r = 0; r < n; r++) {
++        const float  mean = sum[r] / D;
++        const __m512 vm   = _mm512_set1_ps(mean);
++        double       sq   = 0;  // ggml_vec_cvar_f32
++        for (int64_t i = 0; i < D; i += 16) {
++            const __m512 v = _mm512_sub_ps(_mm512_loadu_ps(x[r] + i), vm);
++            sq += (double) _mm512_reduce_add_ps(_mm512_mul_ps(v, v));
++        }
++        const float  variance = sq / (int) D;
++        const __m512 vs       = _mm512_set1_ps(1.0f / sqrtf(variance + eps));
++        float *      o        = out + r * D;
++        for (int64_t i = 0; i < D; i += 16) {
++            const __m512 v = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(x[r] + i), vm), vs);
++            const __m512 p = _mm512_mul_ps(v, _mm512_loadu_ps(scale + i));
++            _mm512_store_ps(o + i, _mm512_add_ps(_mm512_add_ps(v, p), _mm512_loadu_ps(shift + i)));
++        }
++    }
++}
++
++// ---------------------------------------------------------------- what follows a projection
++
++struct rows16 {  // 16 columns of F, turned: 16 rows of 128 values
++    alignas(64) float v[16][DH];
++};
++
++inline void turn(const float * F /* [DH] rows NC apart */, rows16 & o) {
++    for (int k = 0; k < DH; k += 16) {
++        __m512i t[16];
++        for (int r = 0; r < 16; r++) t[r] = _mm512_load_si512(F + (k + r) * NC);
++        transpose16(t);
++        for (int c = 0; c < 16; c++) _mm512_store_si512(o.v[c] + k, t[c]);
++    }
++}
++
++// RMS norm and its weights for 16 columns at once, in place
++void rms_norm(float * F, float eps, const float * w) {
++    __m512d s0 = _mm512_setzero_pd(), s1 = s0;
++    for (int r = 0; r < DH; r++) {
++        const __m512 v = _mm512_load_ps(F + r * NC), q = _mm512_mul_ps(v, v);
++        s0 = _mm512_add_pd(s0, _mm512_cvtps_pd(_mm512_castps512_ps256(q)));
++        s1 = _mm512_add_pd(s1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(q, 1)));
++    }
++    const __m512d dh   = _mm512_set1_pd((double) DH);
++    const __m512  mean = _mm512_insertf32x8(_mm512_castps256_ps512(_mm512_cvtpd_ps(_mm512_div_pd(s0, dh))), _mm512_cvtpd_ps(_mm512_div_pd(s1, dh)), 1);
++    const __m512  s    = _mm512_div_ps(_mm512_set1_ps(1.0f), _mm512_sqrt_ps(_mm512_add_ps(mean, _mm512_set1_ps(eps))));
++    for (int r = 0; r < DH; r++) {
++        _mm512_store_ps(F + r * NC, _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(F + r * NC), s), _mm512_set1_ps(w[r])));
++    }
++}
++
++// The rotary embedding of one row; pe holds [c, -s, s, c] for every pair
++inline void rotate(float * v, const float * pe, bool interleaved) {
++    if (interleaved) {
++        alignas(64) static const int32_t first[16]  = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30};
++        alignas(64) static const int32_t second[16] = {1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31};
++        const __m512i i0 = _mm512_load_si512(first), i1 = _mm512_load_si512(second);
++        for (int k = 0; k < DH; k += 16) {
++            const __m512 x = _mm512_load_ps(v + k), p0 = _mm512_loadu_ps(pe + 2 * k), p1 = _mm512_loadu_ps(pe + 2 * k + 16);
++            const __m512 a = _mm512_mul_ps(_mm512_moveldup_ps(x), _mm512_permutex2var_ps(p0, i0, p1));
++            const __m512 b = _mm512_mul_ps(_mm512_movehdup_ps(x), _mm512_permutex2var_ps(p0, i1, p1));
++            _mm512_store_ps(v + k, _mm512_add_ps(a, b));
++        }
++    } else {
++        alignas(64) static const int32_t cs[16] = {0, 4, 8, 12, 16, 20, 24, 28, 2, 6, 10, 14, 18, 22, 26, 30};
++        const __m512i i = _mm512_load_si512(cs);
++        for (int k = 0; k < DH / 2; k += 16) {
++            const __m512 p0 = _mm512_permutex2var_ps(_mm512_loadu_ps(pe + 4 * k), i, _mm512_loadu_ps(pe + 4 * k + 16));
++            const __m512 p1 = _mm512_permutex2var_ps(_mm512_loadu_ps(pe + 4 * k + 32), i, _mm512_loadu_ps(pe + 4 * k + 48));
++            const __m512 c = _mm512_shuffle_f32x4(p0, p1, 0x44), s = _mm512_shuffle_f32x4(p0, p1, 0xEE);
++            const __m512 a = _mm512_load_ps(v + k), b = _mm512_load_ps(v + DH / 2 + k);
++            _mm512_store_ps(v + k, _mm512_sub_ps(_mm512_mul_ps(a, c), _mm512_mul_ps(b, s)));
++            _mm512_store_ps(v + DH / 2 + k, _mm512_add_ps(_mm512_mul_ps(a, s), _mm512_mul_ps(b, c)));
++        }
++    }
++}
++
++inline __m512i bf16(__m512 lo, __m512 hi) { return (__m512i) _mm512_cvtne2ps_pbh(hi, lo); }
++inline __m512  via_f16(__m512 v) { return _mm512_cvtph_ps(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT)); }
++
++// Queries, keys and values as attention reads them. Pairs of BF16 values fill 32 bits.
++struct qkv {
++    uint32_t * q;  // [head][token][64 pairs along the head]
++    uint32_t * k;  // [head][key tile][64 pairs along the head][64 keys]
++    uint32_t * v;  // [head][key tile][32 pairs of keys][128 values]
++    int64_t    n_q, n_kv;
++    int64_t    first, n_own;  // where the picture's own keys and values start, after those of the references
++    int        q_tiles() const { return (int) ((n_q + QT - 1) / QT); }
++    int        kv_tiles() const { return (int) ((n_kv + QT - 1) / QT); }
++    uint32_t * q_at(int h, int64_t token) const { return q + ((size_t) h * q_tiles() * QT + token) * (DH / 2); }
++    uint32_t * k_at(int h, int t) const { return k + ((size_t) h * kv_tiles() + t) * (DH / 2) * QT; }
++    uint32_t * v_at(int h, int t) const { return v + ((size_t) h * kv_tiles() + t) * (QT / 2) * DH; }
++    static size_t q_bytes(int heads, int64_t n) { return (size_t) heads * up(n, QT) * (DH / 2) * 4; }
++    static size_t kv_bytes(int heads, int64_t n) { return (size_t) heads * up(n, QT) * (DH / 2) * 4; }
++};
++
++inline const float * rope_row(const ggml_tensor * rope, int64_t token) { return (const float *) ((const char *) rope->data + token * rope->nb[3]); }
++
++// The columns [c0, c0 + 16) of F (a head's 128 rows) become queries
++void put_q(float * F, const sd_dit_args & a, const qkv & o, int h, int64_t c0) {
++    if (c0 >= o.n_q) return;
++    rms_norm(F, a.q_eps, (const float *) a.q_norm->data);
++    rows16 t;
++    turn(F, t);
++    const __m512 s = _mm512_set1_ps(a.attn_scale);
++    for (int c = 0; c < 16; c++) {
++        uint32_t * q = o.q_at(h, c0 + c);
++        if (c0 + c >= o.n_q) {
++            memset(q, 0, DH / 2 * 4);
++            continue;
++        }
++        if (a.rope) rotate(t.v[c], rope_row(a.rope, c0 + c), a.rope_interleaved);
++        for (int k = 0; k < DH; k += 32) {
++            _mm512_store_si512(q + k / 2, bf16(_mm512_mul_ps(_mm512_load_ps(t.v[c] + k), s), _mm512_mul_ps(_mm512_load_ps(t.v[c] + k + 16), s)));
++        }
++    }
++}
++
++inline __mmask16 first_of(int n) { return (__mmask16) ((1u << n) - 1); }
++
++// n (at most 16) rows become the keys from number `at` on. They may start anywhere in a tile and end in the next one;
++// other threads may be writing next to them.
++void store_k(const rows16 & t, int n, const qkv & o, int h, int64_t at) {
++    __m512i b[4][16];
++    for (int c = 0; c < 16; c++) {
++        for (int k = 0; k < 4; k++) {
++            b[k][c] = c < n ? bf16(via_f16(_mm512_load_ps(t.v[c] + 32 * k)), via_f16(_mm512_load_ps(t.v[c] + 32 * k + 16))) : _mm512_setzero_si512();
++        }
++    }
++    const int  here = (int) std::min<int64_t>(n, QT - at % QT);
++    uint32_t * p = o.k_at(h, (int) (at / QT)) + at % QT, * next = here < n ? o.k_at(h, (int) (at / QT) + 1) - here : nullptr;
++    for (int k = 0; k < 4; k++) {
++        transpose16(b[k]);
++        for (int r = 0; r < 16; r++) {
++            const size_t row = (size_t) (16 * k + r) * QT;
++            if (n == 16 && at % 16 == 0) {
++                _mm512_store_si512(p + row, b[k][r]);
++            } else {
++                _mm512_mask_storeu_epi32(p + row, first_of(here), b[k][r]);
++                if (next) _mm512_mask_storeu_epi32(next + row, first_of(n) & ~first_of(here), b[k][r]);
++            }
++        }
++    }
++}
++
++// The same for values, two of which share 32 bits
++void store_v(const rows16 & t, int n, const qkv & o, int h, int64_t at) {
++    alignas(64) static const int16_t inter[32] = {0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31};
++    const __m512i idx = _mm512_load_si512(inter);
++    for (int c = 0; c < n;) {
++        const int64_t i   = at + c;
++        const bool    odd = i % 2, both = !odd && c + 1 < n;
++        const float * v0 = t.v[c], * v1 = t.v[both ? c + 1 : c];
++        uint32_t *    p = o.v_at(h, (int) (i / QT)) + (i % QT) / 2 * DH;
++        for (int d = 0; d < DH; d += 16) {
++            const __m512i x = _mm512_permutexvar_epi16(idx, bf16(via_f16(_mm512_load_ps(v0 + d)), via_f16(_mm512_load_ps(v1 + d))));
++            if (both) _mm512_store_si512(p + d, x);
++            else _mm512_mask_storeu_epi16(p + d, odd ? 0xAAAAAAAA : 0x55555555, x);
++        }
++        c += both ? 2 : 1;
++    }
++}
++
++// The rest of the last tile: scores of keys that do not exist are set to minus infinity, but their values are still read
++void clear_rest(const qkv & o, int h) {
++    static const rows16 zero = {};
++    for (int64_t i = o.n_kv, end = up(o.n_kv, QT); i < end;) {
++        const int n = (int) std::min<int64_t>(16 - i % 16, end - i);
++        store_k(zero, n, o, h, i);
++        store_v(zero, n, o, h, i);
++        i += n;
++    }
++}
++
++// The columns [c0, c0 + 16) of F (a head's 128 rows) become keys
++void put_k(float * F, const sd_dit_args & a, const qkv & o, int h, int64_t c0) {
++    const int n = (int) std::min<int64_t>(16, o.n_own - c0);
++    rms_norm(F, a.k_eps, (const float *) a.k_norm->data);
++    rows16 t;
++    turn(F, t);
++    if (a.rope) for (int c = 0; c < n; c++) rotate(t.v[c], rope_row(a.rope, c0 + c), a.rope_interleaved);
++    store_k(t, n, o, h, o.first + c0);
++}
++
++void put_v(const float * F, const qkv & o, int h, int64_t c0) {
++    rows16 t;
++    turn(F, t);
++    store_v(t, (int) std::min<int64_t>(16, o.n_own - c0), o, h, o.first + c0);
++}
++
++// The tokens [c0, c0 + 16) of a reference, which come from number `first` on
++void put_reference(const sd_dit_reference & r, const sd_dit_args & a, const qkv & o, int64_t first, int64_t c0) {
++    const int n = (int) std::min<int64_t>(16, r.rope->ne[3] - c0);
++    rows16    t;
++    for (int h = 0; h < a.heads; h++) {
++        const auto read = [&](const ggml_tensor * kv, int c) {
++            const uint16_t * s = (const uint16_t *) kv->data + ((c0 + c) * a.heads + h) * DH;
++            for (int d = 0; d < DH; d += 16) _mm512_store_ps(t.v[c] + d, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (s + d))));
++        };
++        for (int c = 0; c < n; c++) {
++            read(r.k, c);
++            rotate(t.v[c], rope_row(r.rope, c0 + c), a.rope_interleaved);
++        }
++        store_k(t, n, o, h, first + c0);
++        for (int c = 0; c < n; c++) read(r.v, c);
++        store_v(t, n, o, h, first + c0);
++    }
++}
++
++// ---------------------------------------------------------------- attention
++
++// Queries [64 or fewer] of one head x all its keys and values, step by step as ggml_compute_forward_flash_attn_ext_tiled
++void attend(const qkv & s, int h, int64_t q0, int rows, const float * sinks, float * out, size_t out_stride) {
++    alignas(64) float    kq[QT * QT], acc[QT * DH];
++    alignas(64) uint32_t p[QT * QT / 2];
++    float                S[QT], M[QT];
++    const uint32_t *     q     = s.q_at(h, q0);
++    const int            tiles = s.kv_tiles();
++    memset(acc, 0, sizeof(float) * rows * DH);
++    for (int r = 0; r < rows; r++) {
++        S[r] = 0.0f;
++        M[r] = -INFINITY;
++    }
++    for (int t = 0; t < tiles; t++) {
++        simd_gemm_bf16<false>(kq, q, s.k_at(h, t), rows, DH / 2, QT);
++        const int cols = (int) std::min<int64_t>(QT, s.n_kv - (int64_t) t * QT);
++        for (int r = 0; r < rows; r++) {
++            float * x = kq + r * QT;
++            for (int c = cols; c < QT; c++) x[c] = -INFINITY;
++            __m512 v[4];
++            for (int k = 0; k < 4; k++) v[k] = _mm512_load_ps(x + 16 * k);
++            const float top = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(v[0], v[1]), _mm512_max_ps(v[2], v[3])));
++            uint32_t *  o   = p + r * (QT / 2);
++            if (top == -INFINITY) {
++                memset(o, 0, QT / 2 * 4);
++                continue;
++            }
++            const float old = M[r], max = fmaxf(old, top);
++            if (max > old && old != -INFINITY) {
++                const float ms = expf(old - max);
++                ggml_vec_scale_f32(DH, acc + r * DH, ms);
++                S[r] *= ms;
++            }
++            M[r] = max;
++            const __m512 vm  = _mm512_set1_ps(max);
++            __m512       sum = _mm512_setzero_ps();
++            for (int k = 0; k < 4; k++) {
++                v[k] = ggml_v_expf(_mm512_sub_ps(v[k], vm));
++                sum  = _mm512_add_ps(sum, v[k]);
++            }
++            S[r] += (ggml_float) _mm512_reduce_add_ps(sum);
++            _mm512_store_si512(o, bf16(v[0], v[1]));
++            _mm512_store_si512(o + 16, bf16(v[2], v[3]));
++        }
++        simd_gemm_bf16<true>(acc, p, s.v_at(h, t), rows, QT / 2, DH);
++    }
++    for (int r = 0; r < rows; r++) {
++        if (sinks) {
++            float ms = 1.0f, vs = 1.0f;
++            if (sinks[h] > M[r]) {
++                ms = expf(M[r] - sinks[h]);
++                ggml_vec_scale_f32(DH, acc + r * DH, ms);
++            } else {
++                vs = expf(sinks[h] - M[r]);
++            }
++            S[r] = fmaf(S[r], ms, vs);
++        }
++        const __m512 inv = _mm512_set1_ps(S[r] == 0.0f ? 0.0f : 1.0f / S[r]);
++        for (int d = 0; d < DH; d += 16) _mm512_storeu_ps(out + r * out_stride + d, _mm512_mul_ps(_mm512_load_ps(acc + r * DH + d), inv));
++    }
++}
++
++// ---------------------------------------------------------------- feed-forward
++
++// ggml_vec_gelu_f32: by table, through F16
++inline __m512 gelu(__m512 x) {
++    const __m512i i = _mm512_cvtepu16_epi32(_mm512_cvtps_ph(x, _MM_FROUND_TO_NEAREST_INT));
++    const __m512i t = _mm512_i32gather_epi32(i, ggml_table_gelu_f16, 2);
++    __m512        y = _mm512_cvtph_ps(_mm512_cvtepi32_epi16(t));
++    y = _mm512_mask_mov_ps(y, _mm512_cmp_ps_mask(x, _mm512_set1_ps(10.0f), _CMP_GE_OQ), x);
++    return _mm512_maskz_mov_ps((__mmask16) ~_mm512_cmp_ps_mask(x, _mm512_set1_ps(-10.0f), _CMP_LE_OQ), y);
++}
++
++// 256 rows x 16 columns of F become one super-block of half a tile (see pack16 for the other direction)
++template <bool MINS>
++void pack_turned(const float * F, act_sb * o, int half) {
++    __m512 hi = _mm512_load_ps(F), lo = hi;
++    for (int r = 1; r < QK_K; r++) {
++        const __m512 v = _mm512_load_ps(F + r * NC);
++        hi = _mm512_max_ps(hi, v);
++        lo = _mm512_min_ps(lo, v);
++    }
++    const __m512    neg  = _mm512_sub_ps(_mm512_setzero_ps(), lo);
++    __m512          max  = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(hi, neg, _CMP_GT_OQ), lo, hi);
++    const __mmask16 some = _mm512_cmp_ps_mask(max, _mm512_setzero_ps(), _CMP_NEQ_OQ);
++    __mmask16       tie  = some & _mm512_cmp_ps_mask(hi, neg, _CMP_EQ_OQ);
++    if (tie) {  // both signs reach the maximum: the first one counts
++        alignas(64) float m[16], top[16];
++        _mm512_store_ps(m, max);
++        _mm512_store_ps(top, hi);
++        for (; tie; tie &= tie - 1) {
++            const int c = __builtin_ctz(tie);
++            for (int r = 0; r < QK_K; r++) {
++                const float v = F[r * NC + c];
++                if (v == top[c] || v == -top[c]) {
++                    m[c] = v;
++                    break;
++                }
++            }
++        }
++        max = _mm512_load_ps(m);
++    }
++    const __m512 is = _mm512_maskz_div_ps(some, _mm512_set1_ps(-127.f), max);
++    _mm512_store_ps(o->d + 16 * half, _mm512_maskz_div_ps(some, _mm512_set1_ps(1.0f), is));
++    const __m512i x80 = _mm512_set1_epi8((char) 0x80), one = _mm512_set1_epi8(1);
++    __m512i *     a   = (__m512i *) o->a + half;
++    for (int k = 0; k < 4; k++) {
++        __m512i s[2] = {_mm512_setzero_si512(), _mm512_setzero_si512()};
++        for (int g = 0; g < 16; g++, a += 2) {
++            const float * f = F + (64 * k + 4 * g) * NC;
++            __m512i q = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_load_ps(f), is));
++            q = _mm512_mask_mov_epi8(q, 0x2222222222222222, _mm512_slli_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(_mm512_load_ps(f + NC), is)), 8));
++            q = _mm512_mask_mov_epi8(q, 0x4444444444444444, _mm512_slli_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(_mm512_load_ps(f + 2 * NC), is)), 16));
++            q = _mm512_mask_mov_epi8(q, 0x8888888888888888, _mm512_slli_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(_mm512_load_ps(f + 3 * NC), is)), 24));
++            if (MINS) s[g / 8] = _mm512_dpbusd_epi32(s[g / 8], one, q);
++            _mm512_store_si512(a, _mm512_xor_si512(q, x80));
++        }
++        if (MINS) _mm512_store_si512((__m512i *) o->s[k] + half, _mm512_mask_blend_epi16(0xAAAAAAAA, s[0], _mm512_slli_epi32(s[1], 16)));
++    }
++}
++
++// ---------------------------------------------------------------- the operation
++
++inline void mul_rows(const sd_dit_linear & L, int64_t r0, int n, const act_sb * act, int t0, int t1, int half, wgt_sb * u, float * F, int f_rows) {
++    const int nb = (int) (L.w->ne[0] / QK_K);
++    if (L.w->type == GGML_TYPE_Q4_K) {
++        multiply((const block_q4_K *) L.w->data, L.w->nb[1] / sizeof(block_q4_K), r0, n, act, nb, t0, t1, half, u, F, f_rows);
++    } else {
++        multiply((const block_q6_K *) L.w->data, L.w->nb[1] / sizeof(block_q6_K), r0, n, act, nb, t0, t1, half, u, F, f_rows);
++    }
++}
++
++struct layout {  // of the workspace
++    size_t size = 0;
++    size_t add(size_t bytes) {
++        const size_t at = size;
++        size += (bytes + 63) & ~(size_t) 63;
++        return at;
++    }
++};
++
++struct plan {
++    const sd_dit_args & a;
++    char *              mem;  // null while measuring
++    int64_t             D, N;
++    int                 tiles, half;
++    layout              l;
++
++    // attention
++    qkv      s{};
++    act_sb * act = nullptr, * act2 = nullptr, * act_ctx = nullptr;
++    lora_out dq, dk, dv, d_out;
++    __m512 * acc = nullptr;       // LoRA of the output layer: the 16 sums of every rank and column, added up step by step
++    std::atomic<int> * turn = nullptr;  // how many steps have been added
++
++    work     w_rows, w_ctx, w_refs, w_att, w_out;
++    barrier  bar;
++
++    template <typename T>
++    T * take(size_t count) {
++        const size_t at = l.add(count * sizeof(T));
++        return mem ? (T *) (mem + at) : nullptr;
++    }
++
++    lora_out take_lora(const sd_dit_linear & L, int n_tiles) {
++        lora_out o;
++        for (int k = 0; k < L.n_lora; k++) o.data[k] = take<float>((size_t) L.lora[k].down->ne[1] * NC * n_tiles);
++        return o;
++    }
++
++    void set(work & w, int n_tiles, int64_t steps, int parts) {
++        w.tiles = n_tiles;
++        w.steps = steps;
++        w.parts = parts;
++        w.next  = take<counter>(parts);
++        if (mem) for (int p = 0; p < parts; p++) w.next[p].next.store(0, std::memory_order_relaxed);
++    }
++
++    static int64_t ranks(const sd_dit_linear & L) {
++        int64_t n = 0;
++        for (int k = 0; k < L.n_lora; k++) n += L.lora[k].down->ne[1];
++        return n;
++    }
++
++    plan(const sd_dit_args & args, void * workspace) : a(args), mem((char *) workspace), D(args.x->ne[0]), N(args.x->ne[1]) {
++        tiles          = (int) ((N + NC - 1) / NC);
++        half           = half_tile_of(N);
++        const int  nb  = (int) (D / QK_K);
++        const bool ff  = a.kind == SD_DIT_FEED_FORWARD;
++        const sd_dit_linear & last = ff ? a.ff_out : a.o;
++        act = take<act_sb>((size_t) tiles * nb);
++        if (ff) {
++            const int nb2 = (int) (a.ff_out.w->ne[0] / QK_K);
++            act2 = take<act_sb>((size_t) tiles * nb2);
++            dq   = take_lora(a.ff_in, tiles);
++            set(w_rows, tiles, nb2, parts_for(tiles, nb2));
++        } else {
++            const bool self = a.kind == SD_DIT_SELF_ATTENTION;
++            int64_t groups = 0;  // of 16 tokens
++            for (int r = 0; r < a.n_refs; r++) {
++                s.first += a.refs[r].rope->ne[3];
++                groups  += (a.refs[r].rope->ne[3] + 15) / 16;
++            }
++            set(w_refs, 1, groups, 1);
++            s.n_q   = N;
++            s.n_own = self ? N : a.context->ne[1];
++            s.n_kv  = s.first + s.n_own;
++            s.q    = take<uint32_t>(qkv::q_bytes(a.heads, N) / 4);
++            s.k    = take<uint32_t>(qkv::kv_bytes(a.heads, s.n_kv) / 4);
++            s.v    = take<uint32_t>(qkv::kv_bytes(a.heads, s.n_kv) / 4);
++            act2   = act;  // the projected values are all in s when attention starts
++            dq     = take_lora(a.q, tiles);
++            const int c_tiles = (int) ((s.n_own + NC - 1) / NC);
++            dk     = take_lora(a.k, c_tiles);
++            dv     = take_lora(a.v, c_tiles);
++            set(w_rows, tiles, (self ? 3 : 1) * a.heads, parts_for(tiles, (self ? 3 : 1) * a.heads));
++            if (!self) {
++                act_ctx = take<act_sb>((size_t) c_tiles * (a.context->ne[0] / QK_K));
++                set(w_ctx, c_tiles, 2 * a.heads, 1);
++            }
++            set(w_att, 1, (int64_t) a.heads / 2 * s.q_tiles(), 1);
++        }
++        d_out = take_lora(last, tiles);
++        if (last.n_lora) {
++            acc = take<__m512>((size_t) ranks(last) * NC * tiles);
++            const int64_t n = tiles;
++            turn = take<std::atomic<int>>(n);
++            if (mem) {
++                memset((void *) acc, 0, sizeof(__m512) * ranks(last) * NC * tiles);
++                for (int64_t i = 0; i < n; i++) turn[i].store(0, std::memory_order_relaxed);
++            }
++        }
++        const int64_t steps = (D + O_ROWS - 1) / O_ROWS;
++        set(w_out, tiles, steps, parts_for(tiles, steps));
++    }
++
++    // ---- LoRA of the last layer: its input appears in pieces of 256 values, which have to be added up in order
++    void add_last(const sd_dit_linear & L, int64_t tile, int step, int c, const float * x) const {
++        __m512 * q = acc + ((size_t) tile * NC + c) * ranks(L);
++        for (int k = 0; k < L.n_lora; k++) {
++            lora_down_add(L.lora[k], x, (int64_t) step * QK_K, QK_K, q);
++            q += L.lora[k].down->ne[1];
++        }
++    }
++    void finish_last(const sd_dit_linear & L, int64_t tile) const {
++        for (int c = 0; c < NC; c++) {
++            const __m512 * q = acc + ((size_t) tile * NC + c) * ranks(L);
++            for (int k = 0; k < L.n_lora; k++) {
++                d_out.put(k, L, tile, c, q);
++                q += L.lora[k].down->ne[1];
++            }
++        }
++    }
++    void wait_turn(int64_t tile, int step) const {
++        for (fast::patience p; turn[tile].load(std::memory_order_acquire) != step;) p.look_again();
++    }
++
++    // ---- 1. rows of x (or of the text): normalize, modulate, quantize
++    static void down_all(const sd_dit_linear & L, const lora_out & o, int64_t tile, int c, const float * x) {
++        for (int k = 0; k < L.n_lora; k++) {
++            __m512 q[MAX_RANK];
++            for (int64_t r = 0; r < L.lora[k].down->ne[1]; r++) q[r] = _mm512_setzero_ps();
++            lora_down_add(L.lora[k], x, 0, L.lora[k].down->ne[0], q);
++            o.put(k, L, tile, c, q);
++        }
++    }
++
++    void prepare(int ith, int nth) {
++        const int     nb = (int) (D / QK_K);
++        const int64_t n = (int64_t) tiles * 2, h0 = n * ith / nth, h1 = n * (ith + 1) / nth;
++        float *       y = (float *) scratch<0>(sizeof(float) * 16 * D);
++        for (int64_t h = h0; h < h1; h++) {
++            const float * x[16], * cur[16];
++            const int     cols = (int) std::max<int64_t>(0, std::min<int64_t>(16, N - 16 * h));
++            for (int c = 0; c < cols; c++) x[c] = (const float *) ((const char *) a.x->data + (16 * h + c) * a.x->nb[1]);
++            if (cols) norm_modulate(x, cols, D, a.norm_eps, (const float *) a.scale->data, (const float *) a.shift->data, y);
++            for (int i = 0; i < nb; i++) {
++                for (int c = 0; c < 16; c++) cur[c] = c < cols ? y + c * D + QK_K * i : nullptr;
++                pack16<true>(cur, act + (h / 2) * nb + i, (int) (h & 1));
++            }
++            for (int c = 0; c < 16; c++) {
++                static const float zero[8192] = {};
++                const float * v  = c < cols ? y + c * D : zero;
++                const int     at = (int) (h & 1) * 16 + c;
++                if (a.kind == SD_DIT_FEED_FORWARD) {
++                    down_all(a.ff_in, dq, h / 2, at, v);
++                } else {
++                    down_all(a.q, dq, h / 2, at, v);
++                    if (a.kind == SD_DIT_SELF_ATTENTION) {
++                        down_all(a.k, dk, h / 2, at, v);
++                        down_all(a.v, dv, h / 2, at, v);
++                    }
++                }
++            }
++        }
++    }
++
++    void prepare_context(int ith, int nth) {
++        const int64_t C = a.context->ne[0], L = a.context->ne[1];
++        const int     nb = (int) (C / QK_K);
++        const int64_t n = (int64_t) w_ctx.tiles * 2, h0 = n * ith / nth, h1 = n * (ith + 1) / nth;
++        for (int64_t h = h0; h < h1; h++) {
++            const float * x[16], * cur[16];
++            for (int c = 0; c < 16; c++) x[c] = 16 * h + c < L ? (const float *) ((const char *) a.context->data + (16 * h + c) * a.context->nb[1]) : nullptr;
++            for (int i = 0; i < nb; i++) {
++                for (int c = 0; c < 16; c++) cur[c] = x[c] ? x[c] + QK_K * i : nullptr;
++                pack16<true>(cur, act_ctx + (h / 2) * nb + i, (int) (h & 1));
++            }
++            for (int c = 0; c < 16; c++) {
++                static const float zero[8192] = {};
++                const float * v = x[c] ? x[c] : zero;
++                down_all(a.k, dk, h / 2, (int) (h & 1) * 16 + c, v);
++                down_all(a.v, dv, h / 2, (int) (h & 1) * 16 + c, v);
++            }
++        }
++    }
++
++    // ---- 2. projections
++    void project(int which /* 0: q, 1: k, 2: v */, int h, const act_sb * in, int t0, int t1, int half_tile, wgt_sb * u, float * F) {
++        const sd_dit_linear & L = which == 0 ? a.q : which == 1 ? a.k : a.v;
++        const lora_out &      d = which == 0 ? dq : which == 1 ? dk : dv;
++        mul_rows(L, (int64_t) h * DH, DH, in, t0, t1, half_tile, u, F, DH);
++        for (int t = t0; t < t1; t++) {
++            for (int z = 0; z < 2; z++) {
++                const int64_t c0 = (int64_t) t * NC + 16 * z;
++                if (c0 >= (which == 0 ? s.n_q : s.n_own)) break;
++                float * f = F + (size_t) (t - t0) * DH * NC + 16 * z;
++                lora_up_add(L, d, t, z, (int64_t) h * DH, DH, f);
++                if (which == 0) put_q(f, a, s, h, c0);
++                else if (which == 1) put_k(f, a, s, h, c0);
++                else put_v(f, s, h, c0);
++            }
++        }
++        if (which == 2 && (int64_t) t1 * NC >= s.n_own) clear_rest(s, h);
++    }
++
++    void reference(int64_t step) {
++        int64_t first = 0;
++        for (const sd_dit_reference * r = a.refs;; r++) {
++            const int64_t n = r->rope->ne[3], groups = (n + 15) / 16;
++            if (step < groups) return put_reference(*r, a, s, first, 16 * step);
++            step  -= groups;
++            first += n;
++        }
++    }
++
++    // ---- 3. attention: two heads make a super-block of the output layer's input
++    void attention(int64_t step) {
++        const int     nt = s.q_tiles(), pair = (int) (step / nt), nb = (int) (D / QK_K);
++        const int64_t q0 = (step % nt) * QT;
++        const int     rows = (int) std::min<int64_t>(QT, N - q0);
++        float *       o = (float *) scratch<2>(sizeof(float) * QT * QK_K);
++        const float * sk = a.sinks ? (const float *) a.sinks->data : nullptr;
++        for (int k = 0; k < 2; k++) attend(s, 2 * pair + k, q0, rows, sk, o + k * DH, QK_K);
++        for (int z = 0; z < QT / 16; z++) {
++            const int64_t tile = q0 / NC + z / 2;
++            if (tile >= tiles) break;
++            const float * cur[16];
++            for (int c = 0; c < 16; c++) cur[c] = 16 * z + c < rows ? o + (16 * z + c) * QK_K : nullptr;
++            pack16<true>(cur, act2 + tile * nb + pair, z & 1);
++        }
++        if (a.o.n_lora) {
++            for (int64_t tile = q0 / NC; tile < std::min<int64_t>(tiles, q0 / NC + QT / NC); tile++) {
++                wait_turn(tile, pair);
++                for (int c = 0; c < NC; c++) {
++                    const int64_t r = tile * NC + c - q0;
++                    if (r < rows) add_last(a.o, tile, pair, c, o + r * QK_K);
++                }
++                if (pair == nb - 1) finish_last(a.o, tile);
++                turn[tile].store(pair + 1, std::memory_order_release);
++            }
++        }
++    }
++
++    // ---- 2. of feed-forward: 256 rows of the first layer, GELU, and they are a super-block of the second layer's input
++    void widen(int t0, int t1, int64_t step, wgt_sb * u, float * F) {
++        mul_rows(a.ff_in, step * QK_K, QK_K, act, t0, t1, half, u, F, QK_K);
++        const int  nb2  = (int) (a.ff_out.w->ne[0] / QK_K);
++        const bool mins = a.ff_out.w->type == GGML_TYPE_Q4_K;
++        for (int t = t0; t < t1; t++) {
++            for (int z = 0; z < 2; z++) {
++                float *  f = F + (size_t) (t - t0) * QK_K * NC + 16 * z;
++                act_sb * o = act2 + (size_t) t * nb2 + step;
++                if ((int64_t) t * NC + 16 * z >= N) {  // no such columns: zeros
++                    for (int r = 0; r < QK_K; r++) _mm512_store_ps(f + r * NC, _mm512_setzero_ps());
++                } else {
++                    lora_up_add(a.ff_in, dq, t, z, step * QK_K, QK_K, f);
++                    for (int r = 0; r < QK_K; r++) _mm512_store_ps(f + r * NC, gelu(_mm512_load_ps(f + r * NC)));
++                }
++                mins ? pack_turned<true>(f, o, z) : pack_turned<false>(f, o, z);
++            }
++        }
++        if (a.ff_out.n_lora) {
++            float * y = (float *) scratch<2>(sizeof(float) * 16 * QK_K);
++            for (int t = t0; t < t1; t++) {
++                wait_turn(t, (int) step);
++                for (int z = 0; z < 2; z++) {
++                    const float * f = F + (size_t) (t - t0) * QK_K * NC + 16 * z;
++                    for (int k = 0; k < QK_K; k += 16) {
++                        __m512i v[16];
++                        for (int r = 0; r < 16; r++) v[r] = _mm512_load_si512(f + (k + r) * NC);
++                        transpose16(v);
++                        for (int c = 0; c < 16; c++) _mm512_store_si512(y + c * QK_K + k, v[c]);
++                    }
++                    for (int c = 0; c < 16; c++) {
++                        if ((int64_t) t * NC + 16 * z + c < N) add_last(a.ff_out, t, (int) step, 16 * z + c, y + c * QK_K);
++                    }
++                }
++                if (step == nb2 - 1) finish_last(a.ff_out, t);
++                turn[t].store((int) step + 1, std::memory_order_release);
++            }
++        }
++    }
++
++    // ---- 4. the output layer, the gate and the addition
++    void finish(int t0, int t1, int64_t step, wgt_sb * u, float * F) {
++        const sd_dit_linear & L  = a.kind == SD_DIT_FEED_FORWARD ? a.ff_out : a.o;
++        const int64_t         r0 = step * O_ROWS;
++        const int             n  = (int) std::min<int64_t>(O_ROWS, D - r0);
++        const float *         g  = (const float *) a.gate->data + r0;
++        mul_rows(L, r0, n, act2, t0, t1, half, u, F, O_ROWS);
++        for (int t = t0; t < t1; t++) {
++            for (int z = 0; z < 2; z++) {
++                const int64_t c0 = (int64_t) t * NC + 16 * z;
++                if (c0 >= N) break;
++                float * f = F + (size_t) (t - t0) * O_ROWS * NC + 16 * z;
++                lora_up_add(L, d_out, t, z, r0, n, f);
++                __m512i v[O_ROWS];
++                for (int k = 0; k < n; k += 16) {
++                    for (int r = 0; r < 16; r++) v[k + r] = _mm512_load_si512(f + (k + r) * NC);
++                    transpose16(v + k);
++                }
++                for (int c = 0; c < 16 && c0 + c < N; c++) {
++                    const float * x = (const float *) ((const char *) a.x->data + (c0 + c) * a.x->nb[1]) + r0;
++                    float *       y = (float *) ((char *) a.out->data + (c0 + c) * a.out->nb[1]) + r0;
++                    for (int k = 0; k < n; k += 16) {
++                        const __mmask16 m = n - k >= 16 ? 0xffff : (__mmask16) ((1u << (n - k)) - 1);
++                        const __m512    p = _mm512_mul_ps(_mm512_castsi512_ps(v[k + c]), _mm512_maskz_loadu_ps(m, g + k));
++                        _mm512_mask_storeu_ps(y + k, m, _mm512_add_ps(_mm512_maskz_loadu_ps(m, x + k), p));
++                    }
++                }
++            }
++        }
++    }
++
++    void thread(int ith, int nth) {
++        prepare(ith, nth);
++        if (act_ctx) prepare_context(ith, nth);
++        bar.wait(nth);
++
++        // room for the largest piece: 256 rows x a part of the columns
++        int most = std::max(w_ctx.tiles, 1);
++        for (const work * w : {&w_rows, &w_out}) for (int p = 0; p < w->parts; p++) most = std::max(most, w->begin(p + 1) - w->begin(p));
++        wgt_sb * u = (wgt_sb *) scratch<1>(sizeof(wgt_sb) * GROUPS + sizeof(float) * QK_K * NC * most);
++        float *  F = (float *) (u + GROUPS);
++
++        if (a.kind == SD_DIT_FEED_FORWARD) {
++            w_rows.run(ith, nth, [&](int p, int64_t step) { widen(w_rows.begin(p), w_rows.begin(p + 1), step, u, F); });
++        } else {
++            if (act_ctx) w_ctx.run(ith, nth, [&](int, int64_t step) { project(1 + (int) step / a.heads, (int) step % a.heads, act_ctx, 0, w_ctx.tiles, half_tile_of(s.n_own), u, F); });
++            w_refs.run(ith, nth, [&](int, int64_t step) { reference(step); });
++            w_rows.run(ith, nth, [&](int p, int64_t step) { project((int) step / a.heads, (int) step % a.heads, act, w_rows.begin(p), w_rows.begin(p + 1), half, u, F); });
++            bar.wait(nth);
++            w_att.run(ith, nth, [&](int, int64_t step) { attention(step); });
++        }
++        bar.wait(nth);
++        w_out.run(ith, nth, [&](int p, int64_t step) { finish(w_out.begin(p), w_out.begin(p + 1), step, u, F); });
++    }
++};
++
++// ---------------------------------------------------------------- the interface
++
++bool vector_of(const ggml_tensor * t, int64_t n) {
++    return t && t->type == GGML_TYPE_F32 && t->ne[0] == n && ggml_nelements(t) == n && t->nb[0] == sizeof(float);
++}
++
++bool rows_of(const ggml_tensor * t, int64_t n) {
++    return t && t->type == GGML_TYPE_F32 && t->ne[0] == n && t->ne[2] == 1 && t->ne[3] == 1 && t->nb[0] == sizeof(float) && t->nb[1] % sizeof(float) == 0;
++}
++
++bool lora_matrix(const ggml_tensor * t, int64_t in, int64_t out) {
++    return t && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 || (t->type == GGML_TYPE_Q8_0 && !t->extra)) && t->ne[0] == in && t->ne[1] == out && t->ne[2] == 1 && t->ne[3] == 1 &&
++           ggml_is_contiguous(t);
++}
++
++bool rope_ok(const ggml_tensor * r) {
++    return r && r->type == GGML_TYPE_F32 && r->ne[0] == 2 && r->ne[1] == 2 && r->ne[2] == DH / 2 && r->ne[3] > 0 && ggml_is_contiguous(r);
++}
++
++bool reference_ok(const ggml_tensor * t, int64_t values) {
++    return t && t->type == GGML_TYPE_F16 && ggml_nelements(t) == values && ggml_is_contiguous(t);
++}
++
++bool linear_ok(const sd_dit_linear & L, int64_t in, int64_t out) {
++    const ggml_tensor * w = L.w;
++    if (!w || (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) || w->extra || w->ne[0] != in || w->ne[1] != out || w->ne[2] != 1 || w->ne[3] != 1 ||
++        in % QK_K || w->nb[0] != ggml_type_size(w->type)) {
++        return false;
++    }
++    for (int k = 0; k < L.n_lora; k++) {
++        const ggml_tensor * d = L.lora[k].down, * u = L.lora[k].up;
++        // these are the shapes for which ggml takes llamafile's kernels, whose rounding is followed here
++        if (!d || !u || d->ne[1] % 4 || d->ne[1] > MAX_RANK || !lora_matrix(d, in, d->ne[1]) || !lora_matrix(u, d->ne[1], out) || out % 16) return false;
++    }
++    return true;
++}
++
++bool supports(const sd_dit_args * a) {
++    static const bool on = [] {
++        const char * e = std::getenv("SD_FAST_BLOCK"), * b = std::getenv("SD_FA_BF16"), * m = std::getenv("SD_FAST_MATMUL");
++        return !(e && !strcmp(e, "0")) && !(b && !strcmp(b, "0")) && !(m && !strcmp(m, "0"));
++    }();
++    if (!on || !a->x || !a->out) return false;
++    const int64_t D = a->x->ne[0], N = a->x->ne[1];
++    if (!rows_of(a->x, D) || !rows_of(a->out, D) || a->out->ne[1] != N || D % QK_K || D > 8192 || N < QT || !vector_of(a->scale, D) || !vector_of(a->shift, D) ||
++        !vector_of(a->gate, D)) {
++        return false;
++    }
++    if (a->kind == SD_DIT_FEED_FORWARD) {
++        const int64_t H = a->ff_in.w ? a->ff_in.w->ne[1] : 0;
++        return H > 0 && linear_ok(a->ff_in, D, H) && linear_ok(a->ff_out, H, D);
++    }
++    const bool    self = a->kind == SD_DIT_SELF_ATTENTION;
++    const int64_t C    = self ? D : a->context ? a->context->ne[0] : 0;
++    if (a->heads < 2 || a->heads % 2 || D != (int64_t) a->heads * DH || !vector_of(a->q_norm, DH) || !vector_of(a->k_norm, DH) || !linear_ok(a->q, D, D) || !linear_ok(a->k, C, D) ||
++        !linear_ok(a->v, C, D) || !linear_ok(a->o, D, D)) {
++        return false;
++    }
++    if (self) {
++        for (int r = 0; r < a->n_refs; r++) {
++            const sd_dit_reference & f = a->refs[r];
++            if (!rope_ok(f.rope) || !reference_ok(f.k, D * f.rope->ne[3]) || !reference_ok(f.v, D * f.rope->ne[3])) return false;
++        }
++        return !a->sinks && rope_ok(a->rope) && a->rope->ne[3] == N;
++    }
++    // with fewer than 8 rows ggml multiplies in another way, which rounds differently
++    return !a->rope && !a->n_refs && rows_of(a->context, C) && a->context->ne[1] >= 8 && C <= 8192 && (!a->sinks || vector_of(a->sinks, a->heads));
++}
++
++size_t workspace_size(const sd_dit_args * a) { return plan(*a, nullptr).l.size + 64; }
++
++ggml_status run(ggml_backend_t backend, const sd_dit_args * a, void * workspace) {
++    char * mem = (char *) (((uintptr_t) workspace + 63) & ~(uintptr_t) 63);
++    plan   p(*a, mem);
++    // The result may take the place of x, which is read for the last time in the same step; any other overlap needs a copy
++    const char * x0 = (const char *) a->x->data, * y0 = (const char *) a->out->data;
++    const size_t nx = ggml_nbytes(a->x), ny = ggml_nbytes(a->out);
++    std::unique_ptr<char[]> copy;
++    ggml_tensor x = *a->x;
++    sd_dit_args b = *a;
++    if (x0 != y0 && x0 < y0 + ny && y0 < x0 + nx) {
++        copy.reset(new char[nx]);
++        memcpy(copy.get(), x0, nx);
++        x.data = copy.get();
++        b.x    = &x;
++        plan q(b, mem);
++        return ggml_backend_cpu_run_custom(backend, a->out, [](ggml_tensor *, int ith, int nth, void * d) { ((plan *) d)->thread(ith, nth); }, &q);
++    }
++    return ggml_backend_cpu_run_custom(backend, a->out, [](ggml_tensor *, int ith, int nth, void * d) { ((plan *) d)->thread(ith, nth); }, &p);
++}
++
++}  // namespace
++
++const struct sd_dit_block_api * sd_dit_block_get_api(void) {
++    static const sd_dit_block_api api = {supports, workspace_size, run};
++    return &api;
++}
++
++#else
++
++const struct sd_dit_block_api * sd_dit_block_get_api(void) { return nullptr; }
++
++#endif
+diff --git a/src/ggml-cpu/fast/dit-block.h b/src/ggml-cpu/fast/dit-block.h
+new file mode 100644
+index 0000000..1765fff
+--- /dev/null
++++ b/src/ggml-cpu/fast/dit-block.h
+@@ -0,0 +1,85 @@
++// The three parts of an Anima (Cosmos-Predict2) transformer block, each computed as one operation: self-attention,
++// cross-attention and feed-forward, from the normalization to the addition of the gated result.
++//
++// Computed one by one, the ~20 operations of a part write and read again tensors that do not fit in any cache. Here the
++// values go from one step to the next inside the caches, and every step rounds as the operation it replaces does: the
++// results are the same to the last bit.
++//
++// The graph is recognized in stable-diffusion.cpp (src/core/cpu/dit_block.cpp), which gets this interface from the CPU
++// backend by name, so that it also works where the backend is loaded at run time.
++#pragma once
++
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define SD_DIT_BLOCK_API "sd_dit_block_v1"
++#define SD_DIT_MAX_LORA  8
++#define SD_DIT_MAX_REFS  8
++
++enum sd_dit_kind { SD_DIT_SELF_ATTENTION, SD_DIT_CROSS_ATTENTION, SD_DIT_FEED_FORWARD };
++
++struct sd_dit_lora {
++    const struct ggml_tensor * down;  // F32, F16, BF16 or Q8_0 [in, rank]
++    const struct ggml_tensor * up;    // F32, F16, BF16 or Q8_0 [rank, out]
++    float                      scale;
++};
++
++// w * x + the LoRAs, each scale * (up * (down * x))
++struct sd_dit_linear {
++    const struct ggml_tensor * w;  // Q4_K or Q6_K [in, out]
++    int                        n_lora;
++    struct sd_dit_lora         lora[SD_DIT_MAX_LORA];
++};
++
++// Keys and values kept from another picture
++struct sd_dit_reference {
++    const struct ggml_tensor * k;     // F16, D values for each of L tokens: after the norm, before the rotary embedding
++    const struct ggml_tensor * v;     // F16, the same shape
++    const struct ggml_tensor * rope;  // F32 [2, 2, D / heads / 2, L]
++};
++
++struct sd_dit_args {
++    enum sd_dit_kind kind;
++
++    // out = x + gate * part(norm(x) * (1 + scale) + shift)
++    const struct ggml_tensor * x;                      // F32 [D, N]
++    const struct ggml_tensor * scale, * shift, * gate;  // F32 [D]
++    float                      norm_eps;
++    struct ggml_tensor *       out;  // F32 [D, N]; may be x itself
++
++    // attention: queries and keys pass an RMS norm with weights, in self-attention also the rotary embedding
++    struct sd_dit_linear       q, k, v, o;
++    const struct ggml_tensor * q_norm, * k_norm;  // F32 [D / heads]
++    float                      q_eps, k_eps;
++    int                        heads;
++    float                      attn_scale;
++    const struct ggml_tensor * rope;     // self-attention: F32 [2, 2, D / heads / 2, N]
++    int32_t                    rope_interleaved;  // pairs are neighbours, not the two halves of a head
++    int                        n_refs;            // self-attention: read before its own keys and values, in this order
++    struct sd_dit_reference    refs[SD_DIT_MAX_REFS];
++    const struct ggml_tensor * context;  // cross-attention: F32 [C, L]
++    const struct ggml_tensor * sinks;    // cross-attention: F32 [heads] or null
++
++    // feed-forward: out(gelu(in(x)))
++    struct sd_dit_linear ff_in, ff_out;
++};
++
++struct sd_dit_block_api {
++    bool (*supports)(const struct sd_dit_args * args);
++    size_t (*workspace_size)(const struct sd_dit_args * args);
++    enum ggml_status (*run)(ggml_backend_t backend, const struct sd_dit_args * args, void * workspace);
++};
++
++// Null when the CPU this backend is built for has no AVX-512 with VNNI and BF16
++const struct sd_dit_block_api * sd_dit_block_get_api(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/ggml-cpu/fast/kq-kernel.h b/src/ggml-cpu/fast/kq-kernel.h
+new file mode 100644
+index 0000000..e6821db
+--- /dev/null
++++ b/src/ggml-cpu/fast/kq-kernel.h
+@@ -0,0 +1,344 @@
++// Kernels for Q4_K / Q6_K weights x F32 on CPUs with AVX-512 VNNI, shared by kq-matmul.cpp and dit-block.cpp.
++//
++// The results are the same to the last bit as those of tiled/: inside a super-block (256 values) both add up exact
++// integers, so the order does not matter, and the three float operations that follow for every super-block are done here
++// in the same order with the same rounding as in tiled_run_micro_vnni_8x16. The right-hand side is quantized as
++// quantize_row_q8_K does it. Compile with -ffp-contract=off: where a multiplication and an addition round together, it is
++// written so.
++#pragma once
++
++#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
++#define SD_FAST_KQ 1
++
++#include "../quants.h"
++
++#include <immintrin.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
++namespace kq {
++
++constexpr int NC         = 32;  // columns in a tile
++constexpr int NR         = 6;   // rows in the microkernel: with 32 columns everything stays in registers
++constexpr int GROUPS     = 8;   // groups of rows that share a super-block of the tile while it is in the L1 cache
++constexpr int PART_TILES = 8;   // tiles a thread keeps in its L2 cache (8 x 32 columns x 2048 values: 550 KB)
++
++// One super-block of the NC columns of a tile
++struct alignas(64) act_sb {
++    uint8_t a[64][NC][4];  // values + 128, four neighbours of a column together
++    int16_t s[4][NC][2];   // sums of 32 values, two together (Q4_K only)
++    float   d[NC];
++};
++
++// One super-block of NR rows, unpacked
++struct alignas(64) wgt_sb {
++    int8_t  w[NR][256];
++    int32_t scale[NR][16];  // Q4_K: 8 blocks of 32 values, Q6_K: 16 blocks of 16
++    int16_t mins[NR][8];    // Q4_K
++    int32_t fix[NR];        // -128 x the sum of scale x weight: takes away what the +128 of the activations adds
++    float   d[NR], dmin[NR];
++};
++
++template <typename block> struct traits;
++template <> struct traits<block_q4_K> { static constexpr int blocks = 8;  static constexpr bool mins = true; };
++template <> struct traits<block_q6_K> { static constexpr int blocks = 16; static constexpr bool mins = false; };
++
++// ---------------------------------------------------------------- weights
++
++#define KQ_16(v) v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v
++alignas(64) const int16_t k4_spread[4][32] = {{KQ_16(0), KQ_16(1)}, {KQ_16(2), KQ_16(3)}, {KQ_16(4), KQ_16(5)}, {KQ_16(6), KQ_16(7)}};
++
++inline void unpack(const block_q4_K * x, wgt_sb * o, int r) {
++    uint32_t u[4];
++    memcpy(u, x->scales, 12);
++    u[3]                = ((u[2] >> 4) & 0x0f0f0f0f) | (((u[1] >> 6) & 0x03030303) << 4);
++    const uint32_t uaux = u[1] & 0x3f3f3f3f;
++    u[1]                = (u[2] & 0x0f0f0f0f) | (((u[0] >> 6) & 0x03030303) << 4);
++    u[2]                = uaux;
++    u[0] &= 0x3f3f3f3f;
++    const __m128i su = _mm_set_epi32((int) u[3], (int) u[2], (int) u[1], (int) u[0]);
++    _mm256_store_si256((__m256i *) o->scale[r], _mm256_cvtepu8_epi32(su));
++    _mm_store_si128((__m128i *) o->mins[r], _mm_cvtepu8_epi16(_mm_srli_si128(su, 8)));
++    const __m256i m4  = _mm256_set1_epi8(15);
++    const __m512i one = _mm512_set1_epi8(1), s16 = _mm512_castsi128_si512(_mm_cvtepu8_epi16(su));
++    __m512i       fix = _mm512_setzero_si512();
++    for (int j = 0; j < 4; j++) {
++        const __m256i b  = _mm256_loadu_si256((const __m256i *) (x->qs + 32 * j));
++        const __m256i lo = _mm256_and_si256(b, m4), hi = _mm256_and_si256(_mm256_srli_epi16(b, 4), m4);
++        const __m512i w  = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
++        _mm512_store_si512((__m512i *) (o->w[r] + 64 * j), w);
++        // sums of two values x the scale of their block of 32
++        fix = _mm512_dpwssd_epi32(fix, _mm512_maddubs_epi16(w, one), _mm512_permutexvar_epi16(_mm512_load_si512(k4_spread[j]), s16));
++    }
++    o->fix[r] = -128 * _mm512_reduce_add_epi32(fix);
++    const __m128 dd = _mm_cvtph_ps(_mm_cvtsi32_si128((int) (x->d | (uint32_t) x->dmin << 16)));
++    o->d[r]         = _mm_cvtss_f32(dd);
++    o->dmin[r]      = _mm_cvtss_f32(_mm_movehdup_ps(dd));
++}
++
++inline void unpack(const block_q6_K * x, wgt_sb * o, int r) {
++    const __m512i m15 = _mm512_set1_epi8(15), h48 = _mm512_set1_epi8(48), m32 = _mm512_set1_epi8(32), one = _mm512_set1_epi8(1);
++    // for zmm k (values 64k ... 64k + 63): the scales of its four blocks, eight times each
++    alignas(64) static const uint8_t spread[64] = {
++        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3};
++    const __m128i s8  = _mm_loadu_si128((const __m128i *) x->scales);
++    __m512i       fix = _mm512_setzero_si512();
++    for (int j = 0; j < 2; j++) {
++        const __m512i l = _mm512_loadu_si512(x->ql + 64 * j);  // the low bits of values 0-31 | 32-63, then 64-95 | 96-127
++        const __m512i h = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) (x->qh + 32 * j))),
++                                             _mm256_srli_epi16(_mm256_loadu_si256((const __m256i *) (x->qh + 32 * j)), 2), 1);
++        const __m512i w[2] = {
++            _mm512_sub_epi8(_mm512_or_si512(_mm512_and_si512(l, m15), _mm512_and_si512(_mm512_slli_epi16(h, 4), h48)), m32),
++            _mm512_sub_epi8(_mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(l, 4), m15), _mm512_and_si512(h, h48)), m32),
++        };
++        for (int k = 0; k < 2; k++) {
++            _mm512_store_si512((__m512i *) (o->w[r] + 128 * j + 64 * k), w[k]);
++            // sums of 4 values fit in 16 bits; multiply them by the scale of their block of 16
++            const __m512i sc = _mm512_shuffle_epi8(_mm512_broadcastd_epi32(_mm_cvtsi32_si128(((const int32_t *) x->scales)[2 * j + k])), _mm512_load_si512(spread));
++            const __m512i sw = _mm512_srai_epi32(sc, 24);
++            fix = _mm512_add_epi32(fix, _mm512_mullo_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), one, w[k]), sw));
++        }
++    }
++    _mm512_store_si512((__m512i *) o->scale[r], _mm512_cvtepi8_epi32(s8));
++    o->fix[r] = -128 * _mm512_reduce_add_epi32(fix);
++    o->d[r]   = _cvtsh_ss(x->d);
++}
++
++// ---------------------------------------------------------------- the right-hand side
++
++inline void transpose16(__m512i * v) {  // 16 x 16 int32
++    __m512i t[16];
++    for (int i = 0; i < 16; i += 2) {
++        t[i]     = _mm512_unpacklo_epi32(v[i], v[i + 1]);
++        t[i + 1] = _mm512_unpackhi_epi32(v[i], v[i + 1]);
++    }
++    for (int i = 0; i < 16; i += 4) {
++        v[i]     = _mm512_unpacklo_epi64(t[i], t[i + 2]);
++        v[i + 1] = _mm512_unpackhi_epi64(t[i], t[i + 2]);
++        v[i + 2] = _mm512_unpacklo_epi64(t[i + 1], t[i + 3]);
++        v[i + 3] = _mm512_unpackhi_epi64(t[i + 1], t[i + 3]);
++    }
++    for (int i = 0; i < 4; i++) {
++        t[i]      = _mm512_shuffle_i32x4(v[i], v[i + 4], 0x88);
++        t[i + 4]  = _mm512_shuffle_i32x4(v[i], v[i + 4], 0xDD);
++        t[i + 8]  = _mm512_shuffle_i32x4(v[i + 8], v[i + 12], 0x88);
++        t[i + 12] = _mm512_shuffle_i32x4(v[i + 8], v[i + 12], 0xDD);
++    }
++    for (int i = 0; i < 4; i++) {
++        v[i]      = _mm512_shuffle_i32x4(t[i], t[i + 8], 0x88);
++        v[i + 8]  = _mm512_shuffle_i32x4(t[i], t[i + 8], 0xDD);
++        v[i + 4]  = _mm512_shuffle_i32x4(t[i + 4], t[i + 12], 0x88);
++        v[i + 12] = _mm512_shuffle_i32x4(t[i + 4], t[i + 12], 0xDD);
++    }
++}
++
++// The inverse scale of quantize_row_q8_K for 256 values: -127 / the first value of the largest magnitude, 0 if all are 0
++inline float iscale256(const float * x) {
++    __m512 hi = _mm512_loadu_ps(x), lo = hi, hi2 = _mm512_loadu_ps(x + 16), lo2 = hi2;
++    for (int j = 32; j < 256; j += 32) {
++        const __m512 u = _mm512_loadu_ps(x + j), v = _mm512_loadu_ps(x + j + 16);
++        hi  = _mm512_max_ps(hi, u);
++        lo  = _mm512_min_ps(lo, u);
++        hi2 = _mm512_max_ps(hi2, v);
++        lo2 = _mm512_min_ps(lo2, v);
++    }
++    const float vmax = _mm512_reduce_max_ps(_mm512_max_ps(hi, hi2)), vmin = _mm512_reduce_min_ps(_mm512_min_ps(lo, lo2));
++    float       max  = vmax > -vmin ? vmax : vmin;
++    if (max == 0.0f) {
++        return 0.0f;
++    }
++    if (vmax == -vmin) {  // both signs reach the maximum: the first one counts
++        for (int j = 0; j < 256; j++) {
++            if (x[j] == vmax || x[j] == vmin) {
++                max = x[j];
++                break;
++            }
++        }
++    }
++    return -127.f / max;
++}
++
++// 16 columns (x[c], or zeros where it is null) of one super-block into one half of a tile
++template <bool MINS>
++inline void pack16(const float * const * x, act_sb * o, int half) {
++    const __m512i order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
++    const __m512i one = _mm512_set1_epi8(1), x80 = _mm512_set1_epi8((char) 0x80);
++    alignas(64) float is[16], d[16];
++    for (int c = 0; c < 16; c++) {
++        is[c] = x[c] ? iscale256(x[c]) : 0.0f;
++        d[c]  = is[c] != 0.0f ? 1.0f / is[c] : 0.0f;
++    }
++    _mm512_store_ps(o->d + 16 * half, _mm512_load_ps(d));
++    for (int k = 0; k < 4; k++) {
++        __m512i v[16];
++        for (int c = 0; c < 16; c++) {
++            if (is[c] == 0.0f) {
++                v[c] = _mm512_setzero_si512();
++                continue;
++            }
++            const float * p  = x[c] + 64 * k;
++            const __m512  vs = _mm512_set1_ps(is[c]);
++            const __m512i a0 = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(p), vs));
++            const __m512i a1 = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(p + 16), vs));
++            const __m512i a2 = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(p + 32), vs));
++            const __m512i a3 = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(p + 48), vs));
++            v[c] = _mm512_permutexvar_epi32(order, _mm512_packs_epi16(_mm512_packs_epi32(a0, a1), _mm512_packs_epi32(a2, a3)));
++        }
++        transpose16(v);
++        __m512i * a = (__m512i *) o->a[16 * k] + half;
++        if constexpr (MINS) {
++            __m512i lo = _mm512_setzero_si512(), hi = lo;
++            for (int g = 0; g < 8; g++) {
++                lo = _mm512_dpbusd_epi32(lo, one, v[g]);
++                hi = _mm512_dpbusd_epi32(hi, one, v[g + 8]);
++            }
++            _mm512_store_si512((__m512i *) o->s[k] + half, _mm512_mask_blend_epi16(0xAAAAAAAA, lo, _mm512_slli_epi32(hi, 16)));
++        }
++        for (int g = 0; g < 16; g++) {
++            _mm512_store_si512(a + 2 * g, _mm512_xor_si512(v[g], x80));
++        }
++    }
++}
++
++// ---------------------------------------------------------------- NR rows x NC columns, one super-block
++
++// NZ = 1: only the first 16 columns of the tile are in use
++template <typename block, int ROWS, int NZ, bool FIRST>
++inline void kernel(const wgt_sb * w, const act_sb * t, float * F /* [ROWS][NC] */) {
++    constexpr int  NB   = traits<block>::blocks;
++    constexpr int  NG   = 64 / NB;
++    constexpr bool MINS = traits<block>::mins;
++    __m512i S[ROWS][NZ];
++    for (int r = 0; r < ROWS; r++) {
++        for (int z = 0; z < NZ; z++) {
++            S[r][z] = _mm512_set1_epi32(w->fix[r]);
++        }
++    }
++    const __m512i * a = (const __m512i *) t->a;
++    for (int b = 0; b < NB; b++) {
++        __m512i A[ROWS][NZ];
++        for (int r = 0; r < ROWS; r++) {
++            for (int z = 0; z < NZ; z++) {
++                A[r][z] = _mm512_setzero_si512();
++            }
++        }
++        for (int g = 0; g < NG; g++, a += 2) {
++            __m512i v[NZ];
++            for (int z = 0; z < NZ; z++) {
++                v[z] = _mm512_load_si512(a + z);
++            }
++#pragma GCC unroll 6
++            for (int r = 0; r < ROWS; r++) {
++                const __m512i q = _mm512_set1_epi32(((const int32_t *) w->w[r])[b * NG + g]);
++#pragma GCC unroll 2
++                for (int z = 0; z < NZ; z++) {
++                    A[r][z] = _mm512_dpbusd_epi32(A[r][z], v[z], q);
++                }
++            }
++        }
++#pragma GCC unroll 6
++        for (int r = 0; r < ROWS; r++) {
++            const __m512i s = _mm512_set1_epi32(w->scale[r][b]);
++#pragma GCC unroll 2
++            for (int z = 0; z < NZ; z++) {
++                S[r][z] = _mm512_add_epi32(S[r][z], _mm512_mullo_epi32(A[r][z], s));
++            }
++        }
++    }
++#pragma GCC unroll 2
++    for (int z = 0; z < NZ; z++) {
++        const __m512 d1 = _mm512_load_ps(t->d + 16 * z);
++#pragma GCC unroll 6
++        for (int r = 0; r < ROWS; r++) {
++            __m512 f = _mm512_mul_ps(_mm512_cvtepi32_ps(S[r][z]), _mm512_set1_ps(w->d[r]));
++            if constexpr (MINS) {
++                const int32_t * mn = (const int32_t *) w->mins[r];
++                __m512i m = _mm512_madd_epi16(_mm512_load_si512((const __m512i *) t->s[0] + z), _mm512_set1_epi32(mn[0]));
++#pragma GCC unroll 3
++                for (int p = 1; p < 4; p++) {
++                    m = _mm512_dpwssd_epi32(m, _mm512_load_si512((const __m512i *) t->s[p] + z), _mm512_set1_epi32(mn[p]));
++                }
++                f = _mm512_fnmadd_ps(_mm512_set1_ps(w->dmin[r]), _mm512_cvtepi32_ps(m), f);
++            }
++            float * o = F + r * NC + 16 * z;
++            _mm512_store_ps(o, _mm512_fmadd_ps(f, d1, FIRST ? _mm512_setzero_ps() : _mm512_load_ps(o)));
++        }
++    }
++}
++
++// How n rows are cut into groups of 6 and 4. A last group may reach past n: its rows are repeated ones.
++struct row_groups {
++    int     count = 0;
++    int16_t start[64];
++    int8_t  rows[64];
++    explicit row_groups(int n) {
++        const int rest = n % 6, fours = rest == 4 ? 1 : rest == 2 && n >= 8 ? 2 : 0;
++        int       r    = 0;
++        for (int k = (n - 4 * fours) / 6; k > 0; k--, r += 6) add(r, 6);
++        for (int k = fours; k > 0; k--, r += 4) add(r, 4);
++        if (r < n) add(r, n - r <= 4 ? 4 : 6);
++    }
++    int end() const { return start[count - 1] + rows[count - 1]; }  // n, or a little more
++
++private:
++    void add(int s, int r) { start[count] = (int16_t) s; rows[count++] = (int8_t) r; }
++};
++
++// The rows of up to GROUPS groups x one super-block of one tile
++template <typename block, int NZ, bool FIRST>
++__attribute__((noinline)) void tile_pass(const wgt_sb * u, const row_groups & g, int g0, int g1, const act_sb * t, float * F) {
++    for (int k = g0; k < g1; k++, u++) {
++        if (g.rows[k] == 6) {
++            kernel<block, 6, NZ, FIRST>(u, t, F + g.start[k] * NC);
++        } else {
++            kernel<block, 4, NZ, FIRST>(u, t, F + g.start[k] * NC);
++        }
++    }
++}
++
++// Rows [r0, r0 + n) of the weights x the tiles [t0, t1) of the packed right-hand side (nb super-blocks each).
++// The result is F[tile - t0][row - r0][column]; every tile takes f_rows >= row_groups(n).end() rows of F.
++// half_tile: a tile with 16 columns or less, or -1.
++template <typename block>
++void multiply(const block * w, size_t row_blocks, int64_t r0, int n, const act_sb * act, int nb, int t0, int t1, int half_tile, wgt_sb * u /* [GROUPS] */, float * F, int f_rows) {
++    const row_groups g(n);
++    for (int i = 0; i < nb; i++) {
++        for (int g0 = 0; g0 < g.count; g0 += GROUPS) {
++            const int g1 = std::min(g.count, g0 + GROUPS);
++            for (int k = g0; k < g1; k++) {
++                for (int r = 0; r < g.rows[k]; r++) {
++                    const block * x = w + (r0 + std::min(g.start[k] + r, n - 1)) * row_blocks + i;
++                    unpack(x, u + (k - g0), r);
++                    if (i + 1 < nb) {  // the same row, a little later: too far apart for the hardware to foresee
++                        for (size_t o = 0; o < sizeof(block); o += 64) _mm_prefetch((const char *) (x + 1) + o, _MM_HINT_T1);
++                    }
++                }
++            }
++            for (int t = t0; t < t1; t++) {
++                const act_sb * a = act + (size_t) t * nb + i;
++                float *        f = F + (size_t) (t - t0) * f_rows * NC;
++                if (t == half_tile) {
++                    i == 0 ? tile_pass<block, 1, true>(u, g, g0, g1, a, f) : tile_pass<block, 1, false>(u, g, g0, g1, a, f);
++                } else {
++                    i == 0 ? tile_pass<block, 2, true>(u, g, g0, g1, a, f) : tile_pass<block, 2, false>(u, g, g0, g1, a, f);
++                }
++            }
++        }
++    }
++}
++
++inline int half_tile_of(int64_t columns) {  // the last tile when it holds 16 columns or less
++    return columns % NC > 0 && columns % NC <= 16 ? (int) (columns / NC) : -1;
++}
++
++struct alignas(64) counter {
++    std::atomic<int64_t> next;
++};
++
++}  // namespace kq
++
++#endif
+diff --git a/src/ggml-cpu/fast/kq-matmul.cpp b/src/ggml-cpu/fast/kq-matmul.cpp
+new file mode 100644
+index 0000000..458dcf4
+--- /dev/null
++++ b/src/ggml-cpu/fast/kq-matmul.cpp
+@@ -0,0 +1,189 @@
++// Q4_K / Q6_K weights x F32 on CPUs with AVX-512 VNNI, faster than tiled/ and with the same results to the last bit.
++//
++// Why the results are the same: inside a super-block (256 values) both add up exact integers, so the order does not
++// matter, and the three float operations that follow for every super-block are done here in the same order with the same
++// rounding as in tiled_run_micro_vnni_8x16 (see kernel()). The right-hand side is quantized as quantize_row_q8_K does it.
++//
++// Why it is faster:
++//  - 6 rows x 32 columns at a time: both multipliers stay busy and nothing has to leave the registers.
++//  - The right-hand side is quantized straight into the order the kernel reads it, by whole columns per thread.
++//  - Every thread works on columns that stay in its L2 cache and streams the weights, which all threads share, past them.
++
++#include "kq-matmul.h"
++
++#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
++
++#include "ggml-impl.h"
++#include "ggml-cpu-impl.h"
++#include "ggml-threading.h"
++#include "../quants.h"
++#include "kq-kernel.h"
++
++#include <cstdlib>
++
++using namespace kq;
++
++namespace {
++
++// ---------------------------------------------------------------- the operation
++
++constexpr int CHUNK_ROWS = 48;  // rows a thread takes at a time
++
++struct job {
++    int64_t K, R, N;
++    int     nb, tiles, parts;
++    size_t  tile_bytes() const { return sizeof(act_sb) * nb; }
++    int     part_begin(int p) const { return (int) ((int64_t) p * tiles / parts); }
++};
++
++job make_job(int64_t K, int64_t R, int64_t N) {
++    job j;
++    j.K     = K;
++    j.R     = R;
++    j.N     = N;
++    j.nb    = (int) (K / QK_K);
++    j.tiles = (int) ((N + NC - 1) / NC);
++    j.parts = std::max(1, (j.tiles + PART_TILES / 2) / PART_TILES);
++    return j;
++}
++
++constexpr size_t scratch_bytes = sizeof(wgt_sb) * GROUPS + sizeof(float) * CHUNK_ROWS * NC * (2 * PART_TILES);
++
++// Shared work memory: the counters of the parts, the packed right-hand side, then one scratch area per thread
++size_t work_bytes(const job & j, int nth) {
++    return 64 + sizeof(counter) * j.parts + j.tile_bytes() * j.tiles + GGML_PAD(scratch_bytes, 64) * nth;
++}
++
++template <typename block>
++void pack(const job & j, const char * x, size_t nb1, act_sb * act, int ith, int nth) {
++    // whole halves of tiles (16 columns) per thread: columns next to each other are written by the same thread
++    const int64_t halves = (int64_t) j.tiles * 2, h0 = halves * ith / nth, h1 = halves * (ith + 1) / nth;
++    for (int64_t h = h0; h < h1; h++) {
++        const float * col[16], * cur[16];
++        for (int c = 0; c < 16; c++) {
++            const int64_t n = h * 16 + c;
++            col[c] = n < j.N ? (const float *) (x + n * nb1) : nullptr;
++        }
++        act_sb * t = act + (h / 2) * j.nb;
++        for (int i = 0; i < j.nb; i++) {
++            for (int c = 0; c < 16; c++) {
++                cur[c] = col[c] ? col[c] + QK_K * i : nullptr;
++            }
++            pack16<traits<block>::mins>(cur, t + i, (int) (h & 1));
++        }
++    }
++}
++
++// F[CHUNK_ROWS][NC] of one tile -> dst[column][row]
++inline void store(const job & j, const float * F, int t, int64_t r0, int n, char * dst, size_t nb1) {
++    for (int h = 0; h < NC; h += 16) {
++        const int64_t c0 = (int64_t) t * NC + h;
++        if (c0 >= j.N) {
++            return;
++        }
++        const int cols = (int) std::min<int64_t>(16, j.N - c0);
++        __m512i v[CHUNK_ROWS];
++        for (int k = 0; k < n; k += 16) {
++            for (int r = 0; r < 16; r++) {
++                v[k + r] = _mm512_load_si512(F + (k + r) * NC + h);
++            }
++            transpose16(v + k);
++        }
++        for (int c = 0; c < cols; c++) {
++            float * o = (float *) (dst + (c0 + c) * nb1) + r0;
++            for (int k = 0; k < n; k += 16) {
++                _mm512_mask_storeu_epi32(o + k, n - k >= 16 ? 0xffff : (__mmask16) ((1u << (n - k)) - 1), v[k + c]);
++            }
++        }
++    }
++}
++
++template <typename block>
++void run(const ggml_compute_params * params, ggml_tensor * dst) {
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    const job           j    = make_job(src0->ne[0], src0->ne[1], ggml_nrows(src1));
++    const int           ith = params->ith, nth = params->nth;
++
++    char *    base    = (char *) (((uintptr_t) params->wdata + 63) & ~(uintptr_t) 63);
++    counter * count   = (counter *) base;
++    act_sb *  act     = (act_sb *) (base + sizeof(counter) * j.parts);
++    char *    scratch = (char *) act + j.tile_bytes() * j.tiles + GGML_PAD(scratch_bytes, 64) * ith;
++    wgt_sb *  u       = (wgt_sb *) scratch;
++    float *   F       = (float *) (u + GROUPS);
++    GGML_ASSERT((size_t) ((char *) act + j.tile_bytes() * j.tiles + GGML_PAD(scratch_bytes, 64) * nth - (char *) params->wdata) <= params->wsize);
++
++    if (ith == 0) {
++        for (int p = 0; p < j.parts; p++) {
++            count[p].next.store(0, std::memory_order_relaxed);
++        }
++    }
++    pack<block>(j, (const char *) src1->data, src1->nb[1], act, ith, nth);
++    ggml_barrier(params->threadpool);
++
++    const block * w          = (const block *) src0->data;
++    const size_t  row_blocks = src0->nb[1] / sizeof(block);
++    const int     half       = half_tile_of(j.N);
++    // A thread starts with the part it packed, then helps with the others
++    for (int k = 0, first = (int) ((int64_t) ith * j.parts / nth); k < j.parts; k++) {
++        const int p = (first + k) % j.parts, t0 = j.part_begin(p), t1 = j.part_begin(p + 1);
++        for (;;) {
++            const int64_t r0 = count[p].next.fetch_add(CHUNK_ROWS, std::memory_order_relaxed);
++            if (r0 >= j.R) {
++                break;
++            }
++            const int n = (int) std::min<int64_t>(CHUNK_ROWS, j.R - r0);
++            multiply<block>(w, row_blocks, r0, n, act, j.nb, t0, t1, half, u, F, CHUNK_ROWS);
++            for (int t = t0; t < t1; t++) {
++                store(j, F + (size_t) (t - t0) * CHUNK_ROWS * NC, t, r0, n, (char *) dst->data, dst->nb[1]);
++            }
++        }
++    }
++}
++
++bool enabled() {
++    static const bool on = [] {
++        const char * e = std::getenv("SD_FAST_MATMUL");
++        return e == nullptr || std::strcmp(e, "0") != 0;
++    }();
++    return on;
++}
++
++bool supported(const ggml_tensor * dst) {
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    return enabled() && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++           src0->extra == nullptr && src0->ne[2] == 1 && src0->ne[3] == 1 && src0->ne[0] % QK_K == 0 &&
++           src1->ne[1] >= 8 &&  // below that ggml takes its dot products, which round in another order
++           src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
++           src1->nb[2] == src1->nb[1] * src1->ne[1] && src1->nb[3] == src1->nb[2] * src1->ne[2] &&
++           dst->nb[2] == dst->nb[1] * dst->ne[1] && dst->nb[3] == dst->nb[2] * dst->ne[2];
++}
++
++}  // namespace
++
++size_t ggml_fast_mul_mat_work_size(const struct ggml_tensor * dst, int n_tasks) {
++    if (!supported(dst)) {
++        return 0;
++    }
++    return work_bytes(make_job(dst->src[0]->ne[0], dst->src[0]->ne[1], ggml_nrows(dst->src[1])), n_tasks);
++}
++
++bool ggml_fast_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
++    if (params->use_ref || !supported(dst)) {
++        return false;
++    }
++    if (dst->src[0]->type == GGML_TYPE_Q4_K) {
++        run<block_q4_K>(params, dst);
++    } else {
++        run<block_q6_K>(params, dst);
++    }
++    return true;
++}
++
++#else
++
++size_t ggml_fast_mul_mat_work_size(const struct ggml_tensor *, int) { return 0; }
++bool   ggml_fast_mul_mat(const struct ggml_compute_params *, struct ggml_tensor *) { return false; }
++
++#endif
+diff --git a/src/ggml-cpu/fast/kq-matmul.h b/src/ggml-cpu/fast/kq-matmul.h
+new file mode 100644
+index 0000000..90f5cee
+--- /dev/null
++++ b/src/ggml-cpu/fast/kq-matmul.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include "ggml.h"
++
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct ggml_compute_params;
++
++// Work memory the operation needs; 0 when it does not handle this node
++size_t ggml_fast_mul_mat_work_size(const struct ggml_tensor * dst, int n_tasks);
++
++// True when the node was computed here
++bool ggml_fast_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/ggml-cpu/fast/threads.h b/src/ggml-cpu/fast/threads.h
+new file mode 100644
+index 0000000..bc07413
+--- /dev/null
++++ b/src/ggml-cpu/fast/threads.h
+@@ -0,0 +1,66 @@
++// What the operations of this folder need to share work between threads
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <memory>
++#include <new>
++#include <thread>
++
++#if defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>
++#endif
++
++namespace fast {
++
++// For waiting until another thread has done something. Mostly that takes microseconds, so look again and again at first.
++// When it takes longer, that thread has probably lost its processor: to another program, to another thread of ours where
++// there are more of them than processors, or to another machine on the same host. Then let others run, and when that does
++// not help, sleep a little, which is what a host notices. Looking on would keep the processor from the one that needs it.
++struct patience {
++    int looks = 0;
++    void look_again() {
++        if (++looks < 1000) {
++#if defined(__x86_64__) || defined(_M_X64)
++            _mm_pause();
++#endif
++        } else if (looks < 1300) {
++            std::this_thread::yield();
++        } else {
++            std::this_thread::sleep_for(std::chrono::microseconds(20));
++        }
++    }
++};
++
++struct barrier {
++    std::atomic<int> count{0}, turn{0};
++    void wait(int nth) {
++        const int t = turn.load(std::memory_order_relaxed);
++        if (count.fetch_add(1, std::memory_order_acq_rel) == nth - 1) {
++            count.store(0, std::memory_order_relaxed);
++            turn.store(t + 1, std::memory_order_release);
++        } else {
++            for (patience p; turn.load(std::memory_order_acquire) == t;) p.look_again();
++        }
++    }
++};
++
++struct free_aligned {
++    void operator()(void * p) const { ::operator delete(p, std::align_val_t(64)); }
++};
++
++// Memory of a thread that lasts from one operation to the next
++template <typename TAG>
++char * scratch(size_t bytes) {
++    static thread_local std::unique_ptr<char, free_aligned> mem;
++    static thread_local size_t                              size = 0;
++    if (size < bytes) {
++        mem.reset();
++        mem.reset((char *) ::operator new(bytes, std::align_val_t(64)));
++        size = bytes;
++    }
++    return mem.get();
++}
++
++}  // namespace fast
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index debe312..7520d02 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -15,6 +15,7 @@
+ #include "ggml.h"
+ #include "common.h"
+ #include "tiled/tiled.h"
++#include "fast/kq-matmul.h"
+ 
+ #if defined(_MSC_VER) || defined(__MINGW32__)
+ #include <malloc.h> // using malloc.h with MSC/MINGW
+@@ -1276,6 +1277,11 @@ void ggml_compute_forward_mul_mat(
+         return;
+     }
+ 
++    // Q4_K / Q6_K on AVX-512 VNNI: same results as tiled, faster
++    if (ggml_fast_mul_mat(params, dst)) {
++        return;
++    }
++
+     // If tiled is supported, it will execute the full op here and we return
+     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
+         return;
+@@ -1367,11 +1373,16 @@ UseGgmlGemm1:;
+     #else
+         const int64_t bs = ggml_blck_size(vec_dot_type);
+ 
++        // whole rows per thread where there are enough of them: neighbouring memory for each, and no line shared by two
++        const bool by_row = ne11 >= 4*nth;
++        const int64_t i11_start = by_row ? (ith * ne11) / nth : 0;
++        const int64_t i11_end   = by_row ? ((ith + 1) * ne11) / nth : ne11;
++
+         for (int64_t i13 = 0; i13 < ne13; ++i13) {
+             for (int64_t i12 = 0; i12 < ne12; ++i12) {
+-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
+-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
+-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
++                for (int64_t i11 = i11_start; i11 < i11_end; ++i11) {
++                    int64_t ne10_block_start = by_row ? 0       : (ith * ne10/bs) / nth;
++                    int64_t ne10_block_end   = by_row ? ne10/bs : ((ith + 1) * ne10/bs) / nth;
+                     const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
+                     void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
+ 
+@@ -2901,6 +2912,7 @@ struct ggml_cplan ggml_graph_plan(
+                         // Workspace for tiled (see tiled.h)
+                         cur = GGML_PAD(cur, 64);
+                         cur += ggml_tiled_wdata_size(n_tasks, node);
++                        cur = MAX(cur, ggml_fast_mul_mat_work_size(node, n_tasks));
+                     } break;
+                 case GGML_OP_MUL_MAT_ID:
+                     {
+diff --git a/src/ggml-cpu/ggml-cpu.cpp b/src/ggml-cpu/ggml-cpu.cpp
+index 6974657..da8fdde 100644
+--- a/src/ggml-cpu/ggml-cpu.cpp
++++ b/src/ggml-cpu/ggml-cpu.cpp
+@@ -1,6 +1,8 @@
+ #include "ggml-backend.h"
+ #include "ggml-backend-impl.h"
+ #include "ggml-ext.h"
++#include "fast/conv-block.h"
++#include "fast/dit-block.h"
+ #include "ggml-cpu.h"
+ #include "repack.h"
+ #include "traits.h"
+@@ -118,7 +120,7 @@ static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
+ 
+ static void ggml_backend_cpu_free(ggml_backend_t backend) {
+     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+-    delete[] cpu_ctx->work_data;
++    ggml_aligned_free(cpu_ctx->work_data, cpu_ctx->work_size);
+     delete cpu_ctx;
+     delete backend;
+ }
+@@ -174,8 +176,8 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
+     struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+ 
+     if (cpu_ctx->work_size < cplan.work_size) {
+-        delete[] cpu_ctx->work_data;
+-        cpu_ctx->work_data = new uint8_t[cplan.work_size];
++        ggml_aligned_free(cpu_ctx->work_data, cpu_ctx->work_size);
++        cpu_ctx->work_data = (uint8_t *) ggml_aligned_malloc(cplan.work_size);
+         if (cpu_ctx->work_data == NULL) {
+             cpu_ctx->work_size = 0;
+             return GGML_STATUS_ALLOC_FAILED;
+@@ -660,6 +662,8 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
+     GGML_UNUSED(reg);
+ }
+ 
++enum ggml_status ggml_backend_cpu_run_custom(ggml_backend_t backend, ggml_tensor * output, ggml_custom_op_t callback, void * user_data);
++
+ static enum ggml_status ggml_backend_cpu_ext_parallel(ggml_backend_t backend, ggml_tensor * output,
+                                                       ggml_custom_op_t callback, void * user_data) {
+     if (!ggml_backend_is_cpu(backend) || !output || !callback) {
+@@ -677,10 +681,21 @@ static enum ggml_status ggml_backend_cpu_ext_parallel(ggml_backend_t backend, gg
+     return ggml_backend_cpu_graph_compute(backend, &graph);
+ }
+ 
++// for fast/dit-block.cpp and fast/conv-block.cpp
++enum ggml_status ggml_backend_cpu_run_custom(ggml_backend_t backend, ggml_tensor * output, ggml_custom_op_t callback, void * user_data) {
++    return ggml_backend_cpu_ext_parallel(backend, output, callback, user_data);
++}
++
+ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     if (strcmp(name, "ggml_ext_cpu_parallel_v1") == 0) {
+         return (void *) ggml_backend_cpu_ext_parallel;
+     }
++    if (strcmp(name, SD_DIT_BLOCK_API) == 0) {
++        return (void *) sd_dit_block_get_api;
++    }
++    if (strcmp(name, SD_CONV_BLOCK_API) == 0) {
++        return (void *) sd_conv_block_get_api;
++    }
+     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
+         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
+         return (void *)fct;
+diff --git a/src/ggml-cpu/ops.cpp b/src/ggml-cpu/ops.cpp
+index 5ac10d0..55d6561 100644
+--- a/src/ggml-cpu/ops.cpp
++++ b/src/ggml-cpu/ops.cpp
+@@ -1752,6 +1752,14 @@ static void ggml_compute_forward_repeat_f32(
+ 
+     const ggml_tensor * src0 = dst->src[0];
+ 
++    if (ggml_nelements(src0) == 1 && ggml_is_contiguous(dst)) {
++        // one value everywhere: every thread fills its share
++        const int64_t n = ggml_nelements(dst), dn = (n / params->nth + 16) / 16 * 16;
++        const int64_t i0 = MIN(n, dn * params->ith), i1 = MIN(n, i0 + dn);
++        ggml_vec_set_f32(i1 - i0, (float *) dst->data + i0, *(const float *) src0->data);
++        return;
++    }
++
+     if (params->ith != 0) {
+         return;
+     }
+diff --git a/src/ggml-cpu/tiled/tiled.cpp b/src/ggml-cpu/tiled/tiled.cpp
+index 77e1a99..f276d6b 100644
+--- a/src/ggml-cpu/tiled/tiled.cpp
++++ b/src/ggml-cpu/tiled/tiled.cpp
+@@ -1067,10 +1067,12 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
+ 
+         for (int64_t i13 = 0; i13 < ne13; ++i13) {
+             for (int64_t i12 = 0; i12 < ne12; ++i12) {
+-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
++                // whole rows per thread where there are enough of them
++                const bool by_row = ne11 >= 4*nth;
++                for (int64_t i11 = by_row ? (ith * ne11) / nth : 0; i11 < (by_row ? ((ith + 1) * ne11) / nth : ne11); ++i11) {
+                     size_t bs = ggml_blck_size(vec_dot_type);
+-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
+-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
++                    int64_t ne10_block_start = by_row ? 0       : (ith * ne10/bs) / nth;
++                    int64_t ne10_block_end   = by_row ? ne10/bs : ((ith + 1) * ne10/bs) / nth;
+                     from_float((float *)((char *) src1->data + i13*src1->nb[3] + i12*src1->nb[2] + i11*src1->nb[1] + ne10_block_start*bs*src1->nb[0]),
+                                (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0),
+                                (ne10_block_end - ne10_block_start) * bs);
+diff --git a/src/ggml-ext.cpp b/src/ggml-ext.cpp
+index 1211d8d..149fdd3 100644
+--- a/src/ggml-ext.cpp
++++ b/src/ggml-ext.cpp
+@@ -365,7 +365,7 @@ static bool ggml_ext_is_pure(const ggml_tensor * node, bool allow_inplace = fals
+         case GGML_OP_UNARY: case GGML_OP_GLU:
+         case GGML_OP_FLASH_ATTN_EXT:
+         case GGML_OP_VIEW: case GGML_OP_RESHAPE: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
+-        case GGML_OP_CONT: case GGML_OP_CONCAT: case GGML_OP_REPEAT:
++        case GGML_OP_CONT: case GGML_OP_CONCAT: case GGML_OP_REPEAT: case GGML_OP_IM2COL:
+             return true;
+         case GGML_OP_CUSTOM:
+             return ggml_ext_op_get(node) != nullptr;
+@@ -433,6 +433,55 @@ bool ggml_ext_graph_delay(ggml_cgraph * graph, int first, int count, int before)
+     return true;
+ }
+ 
++// A graph input that no node of the graph writes to: a view of it always shows the same values
++static bool ggml_ext_is_unwritten_input(const ggml_cgraph * graph, const ggml_tensor * tensor) {
++    if (tensor->op != GGML_OP_NONE || tensor->view_src) {
++        return false;
++    }
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        const auto * node = graph->nodes[i];
++        if (node == tensor || (node->view_src && !ggml_ext_is_view(node) && ggml_ext_storage(node) == tensor)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// As ggml_can_fuse_subgraph_ext, but views may also look into graph inputs. owner: the node whose storage the last one
++// overwrites, or -1; its uses have been checked.
++static bool ggml_ext_can_fuse_inputs(const ggml_cgraph * graph, int first, int count, int owner_idx) {
++    const ggml_tensor * checked = nullptr;
++    for (int i = first; i < first + count - 1; ++i) {
++        const auto * node = graph->nodes[i];
++        if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++            return false;
++        }
++        if (i == owner_idx) {
++            continue;
++        }
++        if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
++            return false;
++        }
++        int uses = 0;
++        for (int j = i; j < first + count; ++j) {  // a cast names itself as its destination
++            for (const auto * src : graph->nodes[j]->src) {
++                uses += src == node;
++            }
++        }
++        if (uses != ggml_node_get_use_count(graph, i)) {
++            return false;
++        }
++        const auto * owner = ggml_ext_storage(node);
++        if (owner != node && owner != checked && std::find(graph->nodes + first, graph->nodes + first + count, owner) == graph->nodes + first + count) {
++            if (!ggml_ext_is_unwritten_input(graph, owner)) {
++                return false;
++            }
++            checked = owner;
++        }
++    }
++    return (graph->nodes[first + count - 1]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
++}
++
+ static bool ggml_ext_can_fuse(const ggml_cgraph * graph, int first, int count) {
+     if (count < 2 || count > graph->n_nodes - first) {
+         return false;
+@@ -478,7 +527,8 @@ static bool ggml_ext_can_fuse(const ggml_cgraph * graph, int first, int count) {
+         // Output flags propagate to view owners. The final write must replace their entire layout.
+         outputs[n_outputs++] = owner_idx;
+     }
+-    return ggml_can_fuse_subgraph_ext(graph, indices.data(), count, ops.data(), outputs, n_outputs);
++    return ggml_can_fuse_subgraph_ext(graph, indices.data(), count, ops.data(), outputs, n_outputs) ||
++           ggml_ext_can_fuse_inputs(graph, first, count, outputs[1]);
+ }
+ 
+ static void ggml_ext_optimize_native(ggml_backend_t backend, ggml_cgraph * graph, int first, int end,
+diff --git a/src/ggml.c b/src/ggml.c
+index d2e77fe..ef40423 100644
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -340,6 +340,10 @@ void ggml_log_callback_default(enum ggml_log_level level, const char * text, voi
+ #endif
+ #endif
+ 
++#if defined(__linux__)
++#include <sys/mman.h>
++#endif
++
+ void * ggml_aligned_malloc(size_t size) {
+ #if defined(__s390x__)
+     const int alignment = 256;
+@@ -376,6 +380,14 @@ void * ggml_aligned_malloc(size_t size) {
+             result = EFAULT;
+             break;
+     }
++  #elif defined(__linux__) && defined(MADV_HUGEPAGE)
++    // Large buffers on 2 MB pages: fewer page faults when they are first used and fewer address translations later
++    const size_t huge = (size_t) 2 << 20;
++    const bool   large = size >= 4 * huge;
++    int result = posix_memalign(&aligned_memory, large ? huge : (size_t) alignment, size);
++    if (result == 0 && large) {
++        madvise(aligned_memory, size, MADV_HUGEPAGE); // only advice
++    }
+   #else
+     int result = posix_memalign(&aligned_memory, alignment, size);
+   #endif

@@ -1,0 +1,1770 @@
+diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
+index 6ec14be..227bfa0 100644
+--- a/src/conditioning/conditioner.hpp
++++ b/src/conditioning/conditioner.hpp
+@@ -1,6 +1,7 @@
+ #ifndef __SD_CONDITIONING_CONDITIONER_HPP__
+ #define __SD_CONDITIONING_CONDITIONER_HPP__
+ 
++#include <future>
+ #include <cmath>
+ #include <functional>
+ #include <iomanip>
+@@ -1660,7 +1661,18 @@ struct AnimaConditioner : public Conditioner {
+     bool supports_prompt_formatting() const override { return true; }
+ 
+     std::shared_ptr<Tokenizer> qwen_tokenizer;
+-    T5UniGramTokenizer t5_tokenizer;
++    std::shared_future<std::shared_ptr<T5UniGramTokenizer>> t5_tokenizer = shared_t5();
++
++    // The tokenizers never change: make them once, and keep them for the next picture. T5's is made on the side.
++    static std::shared_future<std::shared_ptr<T5UniGramTokenizer>> shared_t5() {
++        static const auto made = std::async(std::launch::async, [] { return std::make_shared<T5UniGramTokenizer>(); }).share();
++        return made;
++    }
++    static std::shared_ptr<Tokenizer> shared_qwen() {
++        static const std::shared_ptr<Tokenizer> made = std::make_shared<Qwen2Tokenizer>();
++        return made;
++    }
++
+     std::shared_ptr<LLM::LLMRunner> llm;
+ 
+     AnimaConditioner(ggml_backend_t backend,
+@@ -1675,7 +1687,7 @@ struct AnimaConditioner : public Conditioner {
+                                                           weight_manager);
+         qwen_tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, 151643);
+         if (!qwen_tokenizer) {
+-            qwen_tokenizer = std::make_shared<Qwen2Tokenizer>();
++            qwen_tokenizer = shared_qwen();
+         }
+     }
+ 
+@@ -1765,13 +1777,13 @@ struct AnimaConditioner : public Conditioner {
+             const std::string& curr_text = item.first;
+             float curr_weight            = item.second;
+             std::vector<int> curr_tokens;
+-            if (!t5_tokenizer.encode(curr_text, curr_tokens)) {
++            if (!t5_tokenizer.get()->encode(curr_text, curr_tokens)) {
+                 return {};
+             }
+             t5_tokens.insert(t5_tokens.end(), curr_tokens.begin(), curr_tokens.end());
+             t5_weights.insert(t5_weights.end(), curr_tokens.size(), curr_weight);
+         }
+-        t5_tokenizer.pad_tokens(t5_tokens, &t5_weights, nullptr);
++        t5_tokenizer.get()->pad_tokens(t5_tokens, &t5_weights, nullptr);
+ 
+         return {qwen_tokens, qwen_weights, t5_tokens, t5_weights};
+     }
+diff --git a/src/core/cpu/conv_block.cpp b/src/core/cpu/conv_block.cpp
+new file mode 100644
+index 0000000..a649be7
+--- /dev/null
++++ b/src/core/cpu/conv_block.cpp
+@@ -0,0 +1,197 @@
++#include "core/cpu/registration.h"
++
++#ifndef SD_USE_UPSTREAM_GGML
++#include <algorithm>
++#include <cstring>
++#include <utility>
++
++#include "ggml-ext.h"
++
++#include "../../../ggml/src/ggml-cpu/fast/conv-block.h"
++
++// Recognizes the convolutions of an autoencoder, together with what surrounds them, and has the CPU backend compute each as
++// one operation (see ggml/src/ggml-cpu/fast/conv-block.h). Anything that looks different is left as it is.
++namespace sd_cpu {
++    namespace {
++        bool is_view(const ggml_tensor* t) {
++            return t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE;
++        }
++
++        struct Matcher {
++            ggml_tensor* const* nodes;
++            int available;
++            sd_conv_args args{};
++            int at = 0;
++
++            // the next node that computes something, or null
++            ggml_tensor* next() {
++                do at++;
++                while (at < available && is_view(nodes[at]));
++                return at < available ? nodes[at] : nullptr;
++            }
++
++            // everything after nodes[at] that reads t, directly or through views
++            int uses(const ggml_tensor* t) const {
++                int n = 0;
++                for (int i = at + 1; i < available; i++) {
++                    for (const auto* s : nodes[i]->src) {
++                        if (s == t) n += is_view(nodes[i]) ? uses(nodes[i]) : 1;
++                    }
++                }
++                return n;
++            }
++
++            static const ggml_tensor* unreshape(const ggml_tensor* t) {
++                while (t && t->op == GGML_OP_RESHAPE) t = t->src[0];
++                return t;
++            }
++
++            // the number of nodes from nodes[0] to the end of the convolution, or 0
++            int match() {
++                const ggml_tensor* t = nodes[0];
++                const ggml_tensor* zero = nullptr;
++                if (t->op == GGML_OP_SCALE) {  // zeros: a number times 0, repeated
++                    float p[2];
++                    std::memcpy(p, t->op_params, sizeof(p));
++                    if (p[0] != 0.0f || p[1] != 0.0f || ggml_nelements(t) != 1) return 0;
++                    const auto* r = next();
++                    if (!r || r->op != GGML_OP_REPEAT || r->src[0] != t) return 0;
++                    zero = r;
++                    t    = next();
++                    if (!t || t->op != GGML_OP_CONCAT || t->src[1] != zero) return 0;
++                }
++                const ggml_tensor* input = nullptr;
++                if (t->op == GGML_OP_CONCAT) {
++                    if (t->op_params[0] != 2 || t->type != GGML_TYPE_F32) return 0;
++                    args.x = t->src[0];
++                    if (zero) {
++                        args.zeros = zero->ne[2];
++                    } else {
++                        args.more = t->src[1];
++                    }
++                    input = t;
++                    t     = next();
++                }
++                if (!t || t->op != GGML_OP_IM2COL || t->type != GGML_TYPE_F16) return 0;
++                if (input) {
++                    if (t->src[1] != input) return 0;
++                } else {
++                    args.x = t->src[1];
++                }
++                args.kernel     = t->src[0];
++                args.stride     = t->op_params[0];
++                const int pad   = static_cast<int>(args.kernel->ne[0] / 2);
++                const int32_t p[] = {args.stride, args.stride, pad, pad, 1, 1, 1};
++                if (std::memcmp(p, t->op_params, sizeof(p)) != 0) return 0;
++
++                const auto* m = next();
++                if (!m || m->op != GGML_OP_MUL_MAT || unreshape(m->src[0]) != t || unreshape(m->src[1]) != args.kernel || m->op_params[0] || m->op_params[1]) return 0;
++                auto* out         = next();
++                const auto* turn = out ? out->src[0] : nullptr;
++                if (!out || out->op != GGML_OP_CONT || !turn || turn->op != GGML_OP_PERMUTE || turn->op_params[0] != 0 || turn->op_params[1] != 1 ||
++                    turn->op_params[2] != 3 || turn->op_params[3] != 2 || unreshape(turn->src[0]) != m) {
++                    return 0;
++                }
++                // bias, residual connection and ReLU, as far as nobody else needs the value before them
++                int last            = at;
++                const auto extend = [&](ggml_op op) -> ggml_tensor* {
++                    if (uses(out) != 1) return nullptr;
++                    auto* n = next();
++                    return n && n->op == op && n->type == GGML_TYPE_F32 && ggml_are_same_shape(n, out) ? n : nullptr;
++                };
++                const auto accept = [&](ggml_tensor* n) {
++                    out  = n;
++                    last = at;
++                };
++                auto* n = extend(GGML_OP_ADD);
++                if (n && n->src[0] == out && n->src[1]->ne[0] == 1 && n->src[1]->ne[1] == 1 && ggml_nelements(n->src[1]) == out->ne[2]) {
++                    args.bias = n->src[1];
++                    accept(n);
++                    n = extend(GGML_OP_ADD);
++                }
++                if (n && (n->src[0] == out || n->src[1] == out) && n->src[0] != n->src[1]) {
++                    const auto* other = n->src[0] == out ? n->src[1] : n->src[0];
++                    if (ggml_are_same_shape(other, out) && other->type == GGML_TYPE_F32) {
++                        args.skip = other;
++                        accept(n);
++                    }
++                }
++                at = last;
++                n  = extend(GGML_OP_UNARY);
++                if (n && ggml_get_unary_op(n) == GGML_UNARY_OP_RELU && n->src[0] == out) {
++                    args.relu = true;
++                    accept(n);
++                }
++                args.out = out;
++                return last + 1;
++            }
++        };
++
++        const sd_conv_block_api* api = nullptr;
++
++        int block_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
++            auto* view = const_cast<ggml_cgraph*>(graph);
++            Matcher m{ggml_graph_nodes(view) + first, ggml_graph_n_nodes(view) - first};
++            const int count = m.match();
++            return count && api->supports(&m.args) ? count : 0;
++        }
++
++        ggml_status block_prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void** state, size_t* bytes, void*) {
++            Matcher m{nodes, count};
++            if (m.match() != count) return GGML_STATUS_FAILED;
++            *bytes = api->workspace_size(&m.args);
++            *state = new sd_conv_args(m.args);
++            return GGML_STATUS_SUCCESS;
++        }
++
++        void block_destroy(void* state, void*) {
++            delete static_cast<sd_conv_args*>(state);
++        }
++
++        ggml_status block_execute(const ggml_ext_execution_context* context, ggml_tensor* const*, int, void* state, void*) {
++            sd_conv_args a = *static_cast<const sd_conv_args*>(state);
++            // views inside the convolution are not given an address: work it out from the tensors they look into
++            ggml_tensor copies[5];
++            int n = 0;
++            for (const ggml_tensor** t : {&a.x, &a.more, &a.kernel, &a.bias, &a.skip}) {
++                if (*t && (*t)->view_src) {
++                    copies[n]      = **t;
++                    copies[n].data = static_cast<char*>((*t)->view_src->data) + (*t)->view_offs;
++                    *t             = &copies[n++];
++                }
++            }
++            return api->run(context->backend, &a, ggml_backend_buffer_get_base(context->workspace));
++        }
++    }
++
++    void register_conv_block(ggml_backend_dev_t device) {
++        auto get = reinterpret_cast<const sd_conv_block_api* (*)()>(ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(device), SD_CONV_BLOCK_API));
++        api      = get ? get() : nullptr;
++        if (!api || !api->available()) {
++            api = nullptr;
++            return;
++        }
++        ggml_ext_kernel_desc desc = {};
++        desc.abi_version          = GGML_EXT_ABI_VERSION;
++        desc.priority             = 300;
++        desc.match                = block_match;
++        desc.prepare              = block_prepare;
++        desc.destroy              = block_destroy;
++        desc.execute              = block_execute;
++        // the operation a convolution starts with here: zeros or another frame to join, or neither
++        const std::pair<ggml_op, const char*> starts[] = {
++            {GGML_OP_SCALE, "sd.conv_block_zeros.cpu.v1"}, {GGML_OP_CONCAT, "sd.conv_block_concat.cpu.v1"}, {GGML_OP_IM2COL, "sd.conv_block.cpu.v1"}};
++        for (const auto& [op, name] : starts) {
++            desc.op   = op;
++            desc.name = name;
++            GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
++        }
++    }
++
++    bool has_conv_block() { return api != nullptr; }
++}
++
++bool sd_ggml_has_conv_block() { return sd_cpu::has_conv_block(); }
++#else
++bool sd_ggml_has_conv_block() { return false; }
++#endif
+diff --git a/src/core/cpu/dit_block.cpp b/src/core/cpu/dit_block.cpp
+new file mode 100644
+index 0000000..4f4b0f9
+--- /dev/null
++++ b/src/core/cpu/dit_block.cpp
+@@ -0,0 +1,291 @@
++#include "core/cpu/registration.h"
++#include "core/ggml_extensions.h"
++
++#ifndef SD_USE_UPSTREAM_GGML
++#include <algorithm>
++#include <cstring>
++#include <memory>
++#include <vector>
++
++#include "../../../ggml/src/ggml-cpu/fast/dit-block.h"
++
++// Recognizes the three parts of an Anima transformer block in a graph and has the CPU backend compute each of them as
++// one operation (see ggml/src/ggml-cpu/fast/dit-block.h). A part that looks different in any way is left as it is.
++namespace sd_cpu {
++    namespace {
++        bool is_view(const ggml_tensor* t) {
++            return t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE;
++        }
++
++        // Through reshapes, and views of a whole tensor
++        const ggml_tensor* unreshape(const ggml_tensor* t) {
++            while (t && t->src[0] &&
++                   (t->op == GGML_OP_RESHAPE ||
++                    (t->op == GGML_OP_VIEW && t->type == t->src[0]->type && ggml_nelements(t) == ggml_nelements(t->src[0]) && ggml_is_contiguous(t) &&
++                     ggml_is_contiguous(t->src[0]) && t->view_offs == t->src[0]->view_offs))) {
++                t = t->src[0];
++            }
++            return t;
++        }
++
++        struct Matcher {
++            ggml_tensor* const* nodes;
++            int available;
++            sd_dit_args args{};
++            std::vector<const ggml_tensor*> used;
++
++            bool use(const ggml_tensor* t, ggml_op op) {
++                if (!t || t->op != op) return false;
++                used.push_back(t);
++                return true;
++            }
++
++            // a vector out of the modulation: a view, copied to its own tensor
++            const ggml_tensor* vector(const ggml_tensor* t) {
++                t = unreshape(t);
++                if (!t) return nullptr;
++                if (t->op == GGML_OP_CONT) {
++                    used.push_back(t);
++                    t = t->src[0];
++                }
++                return t && ggml_is_contiguous(t) ? t : nullptr;
++            }
++
++            bool lora(const ggml_tensor* t, const ggml_tensor* in, sd_dit_lora& l) {
++                l.scale = 1.0f;
++                if (t && t->op == GGML_OP_SCALE) {
++                    float p[2];
++                    std::memcpy(p, t->op_params, sizeof(p));
++                    if (p[1] != 0.0f) return false;
++                    l.scale = p[0];
++                    used.push_back(t);
++                    t = t->src[0];
++                }
++                if (!use(t, GGML_OP_MUL_MAT)) return false;
++                l.up        = t->src[0];
++                const auto* d = t->src[1];
++                if (!use(d, GGML_OP_MUL_MAT)) return false;
++                l.down = d->src[0];
++                return d->src[1] == in && plain(t) && plain(d);
++            }
++
++            // no hint for another way to multiply, no request for another precision
++            static bool plain(const ggml_tensor* t) {
++                return t->op_params[0] == 0 && t->op_params[1] == 0;
++            }
++
++            // t = w * in, plus any number of LoRAs
++            bool linear(const ggml_tensor* t, sd_dit_linear& l, const ggml_tensor*& in) {
++                std::vector<const ggml_tensor*> extra;
++                while (t && t->op == GGML_OP_ADD) {
++                    used.push_back(t);
++                    extra.push_back(t->src[1]);
++                    t = t->src[0];
++                }
++                if (!use(t, GGML_OP_MUL_MAT) || !plain(t) || extra.size() > SD_DIT_MAX_LORA) return false;
++                l.w = t->src[0];
++                in  = t->src[1];
++                for (size_t i = extra.size(); i-- > 0;) {
++                    if (!lora(extra[i], in, l.lora[l.n_lora])) return false;
++                    l.n_lora++;
++                }
++                return true;
++            }
++
++            bool rms_norm(const ggml_tensor*& t, const ggml_tensor*& weight, float& eps) {
++                if (!use(t, GGML_OP_MUL)) return false;
++                const bool first = t->src[0] && t->src[0]->op == GGML_OP_RMS_NORM;
++                const auto* n    = first ? t->src[0] : t->src[1];
++                weight           = first ? t->src[1] : t->src[0];
++                if (!use(n, GGML_OP_RMS_NORM)) return false;
++                std::memcpy(&eps, n->op_params, sizeof(eps));
++                t = unreshape(n->src[0]);
++                return true;
++            }
++
++            static bool heads_first(const ggml_tensor* t) {  // [head, heads, tokens] seen as [head, tokens, heads]
++                return t && t->op == GGML_OP_PERMUTE && t->op_params[0] == 0 && t->op_params[1] == 2 && t->op_params[2] == 1 && t->op_params[3] == 3;
++            }
++
++            bool to_f16(const ggml_tensor*& t) {
++                t = unreshape(t);
++                if (!t || t->type != GGML_TYPE_F16 || !use(t, GGML_OP_CPY)) return false;
++                t = t->src[0];
++                return t && t->type == GGML_TYPE_F32;
++            }
++
++            bool rope(const ggml_tensor*& t, const ggml_tensor*& pe, int32_t& interleaved) {
++                t = unreshape(t);
++                if (!t || ggml_ext_op_get(t) != sd_ggml_rope_op() || !sd_ggml_rope_describe(t)) return false;
++                used.push_back(t);
++                std::memcpy(&interleaved, ggml_ext_op_attributes(t), sizeof(interleaved));
++                pe = t->src[1];
++                t  = unreshape(t->src[0]);
++                return true;
++            }
++
++            // keys or values of other pictures, joined in front of t's own: join(first, join(second, ... own))
++            bool references(const ggml_tensor*& t, bool keys) {
++                int n = 0;
++                for (t = unreshape(t); t && t->op == GGML_OP_CONCAT; t = unreshape(t->src[1]), n++) {
++                    if (n == SD_DIT_MAX_REFS || t->op_params[0] != (keys ? 1 : 2)) return false;
++                    used.push_back(t);
++                    const auto* r       = unreshape(t->src[0]);
++                    int32_t interleaved = 0;
++                    if (keys && (!rope(r, args.refs[n].rope, interleaved) || interleaved != args.rope_interleaved)) return false;
++                    if (!r || r->type != GGML_TYPE_F32 || !use(r, GGML_OP_CPY)) return false;  // from F16
++                    (keys ? args.refs[n].k : args.refs[n].v) = r->src[0];
++                }
++                if (keys) args.n_refs = n;
++                return n == args.n_refs;
++            }
++
++            bool attention(const ggml_tensor* t, const ggml_tensor* m) {
++                const auto* a = unreshape(t);
++                if (!use(a, GGML_OP_FLASH_ATTN_EXT) || a->src[3] || a->src[5]) return false;
++                float p[3];
++                std::memcpy(p, a->op_params, sizeof(p));
++                if (p[1] != 0.0f || p[2] != 0.0f || (a->op_params[3] != 0 && a->op_params[3] != GGML_PREC_F32)) return false;
++                args.attn_scale = p[0];
++                args.heads      = static_cast<int>(a->src[0]->ne[2]);
++                if (a->src[0]->ne[3] != 1 || a->src[1]->ne[2] != args.heads || a->src[2]->ne[2] != args.heads) return false;
++                const ggml_tensor *q = a->src[0], *k = a->src[1], *v = a->src[2], *in = nullptr;
++                if (!to_f16(k) || !to_f16(v) || !heads_first(v)) return false;
++                v                 = v->src[0];
++                const bool rotary = rope(q, args.rope, args.rope_interleaved);
++                if (rotary && (!references(k, true) || !references(v, false))) return false;
++                if (!linear(unreshape(v), args.v, in)) return false;
++                const ggml_tensor* context = in;
++                if (rotary) {
++                    args.kind              = SD_DIT_SELF_ATTENTION;
++                    const ggml_tensor* pe  = nullptr;
++                    int32_t interleaved    = 0;
++                    if (!rope(k, pe, interleaved) || pe != args.rope || interleaved != args.rope_interleaved || a->src[4] || context != m) return false;
++                } else {
++                    args.kind    = SD_DIT_CROSS_ATTENTION;
++                    args.context = context;
++                    args.sinks   = a->src[4];
++                    for (const auto** t2 : {&q, &k}) {
++                        *t2 = unreshape(*t2);
++                        if (!use(*t2, GGML_OP_CONT) || !heads_first((*t2)->src[0])) return false;
++                        *t2 = unreshape((*t2)->src[0]->src[0]);
++                    }
++                }
++                if (!rms_norm(q, args.q_norm, args.q_eps) || !rms_norm(k, args.k_norm, args.k_eps)) return false;
++                if (!linear(q, args.q, in) || in != m) return false;
++                return linear(k, args.k, in) && in == context;
++            }
++
++            // The number of nodes from nodes[0], a NORM, to the end of the part it starts, or 0
++            int match() {
++                const auto* norm = nodes[0];
++                const auto* x    = norm->src[0];
++                if (norm->op != GGML_OP_NORM || !x || x->type != GGML_TYPE_F32) return 0;
++                std::memcpy(&args.norm_eps, norm->op_params, sizeof(float));
++                int last = 1;
++                while (last < available && !(nodes[last]->op == GGML_OP_ADD && nodes[last]->src[0] == x && nodes[last]->src[1] && nodes[last]->src[1]->op == GGML_OP_MUL)) {
++                    if (nodes[last]->op == GGML_OP_NORM || nodes[last]->src[0] == x) return 0;
++                    last++;
++                }
++                if (last == available) return 0;
++                auto* end        = nodes[last];
++                const auto* gate = end->src[1];
++                args.x           = x;
++                args.out         = end;
++                used             = {norm, end, gate};
++                args.gate        = vector(gate->src[1]);
++                sd_dit_linear out{};
++                const ggml_tensor* in = nullptr;
++                if (!args.gate || !linear(unreshape(gate->src[0]), out, in)) return 0;
++
++                // what the part starts from: norm(x) * (1 + scale) + shift
++                const ggml_tensor* m = nullptr;
++                for (int i = 1; i < last && !m; i++) {
++                    if (ggml_ext_op_get(nodes[i]) == sd_ggml_modulate_op() && nodes[i]->src[0] == norm) m = nodes[i];
++                }
++                if (!m || !sd_ggml_modulate_describe(m) || !m->src[2]) return 0;
++                used.push_back(m);
++                args.scale = vector(m->src[1]);
++                args.shift = vector(m->src[2]);
++                if (!args.scale || !args.shift) return 0;
++
++                if (in && in->op == GGML_OP_UNARY && ggml_get_unary_op(in) == GGML_UNARY_OP_GELU) {
++                    used.push_back(in);
++                    args.kind   = SD_DIT_FEED_FORWARD;
++                    args.ff_out = out;
++                    if (!linear(in->src[0], args.ff_in, in) || in != m) return 0;
++                } else {
++                    args.o = out;
++                    if (!attention(in, m)) return 0;
++                }
++                for (int i = 0; i <= last; i++) {
++                    if (!is_view(nodes[i]) && std::find(used.begin(), used.end(), nodes[i]) == used.end()) return 0;
++                }
++                for (const auto* t : used) {
++                    if (std::find(nodes, nodes + last + 1, t) == nodes + last + 1) return 0;
++                }
++                return last + 1;
++            }
++        };
++
++        const sd_dit_block_api* api = nullptr;
++
++        int block_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
++            auto* view = const_cast<ggml_cgraph*>(graph);
++            Matcher m{ggml_graph_nodes(view) + first, std::min(ggml_graph_n_nodes(view) - first, 400)};
++            const int count = m.match();
++            return count && api->supports(&m.args) ? count : 0;
++        }
++
++        ggml_status block_prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void** state, size_t* bytes, void*) {
++            Matcher m{nodes, count};
++            if (m.match() != count) return GGML_STATUS_FAILED;
++            *bytes = api->workspace_size(&m.args);
++            *state = new sd_dit_args(m.args);
++            return GGML_STATUS_SUCCESS;
++        }
++
++        void block_destroy(void* state, void*) {
++            delete static_cast<sd_dit_args*>(state);
++        }
++
++        ggml_status block_execute(const ggml_ext_execution_context* context, ggml_tensor* const*, int, void* state, void*) {
++            sd_dit_args a = *static_cast<const sd_dit_args*>(state);
++            // views may not have been given their address: work it out from the tensors they look into
++            ggml_tensor copies[3 + 2 * SD_DIT_MAX_REFS];
++            int n           = 0;
++            const auto find = [&](const ggml_tensor*& t) {
++                if (t->view_src) {
++                    copies[n]      = *t;
++                    copies[n].data = static_cast<char*>(t->view_src->data) + t->view_offs;
++                    t              = &copies[n++];
++                }
++            };
++            find(a.scale);
++            find(a.shift);
++            find(a.gate);
++            for (int r = 0; r < a.n_refs; r++) {
++                find(a.refs[r].k);
++                find(a.refs[r].v);
++            }
++            return api->run(context->backend, &a, ggml_backend_buffer_get_base(context->workspace));
++        }
++    }
++
++    void register_dit_block(ggml_backend_dev_t device) {
++        auto get = reinterpret_cast<const sd_dit_block_api* (*)()>(ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(device), SD_DIT_BLOCK_API));
++        api      = get ? get() : nullptr;
++        if (!api) return;
++        ggml_ext_kernel_desc desc = {};
++        desc.abi_version          = GGML_EXT_ABI_VERSION;
++        desc.name                 = "sd.dit_block.cpu.v1";
++        desc.op                   = GGML_OP_NORM;
++        desc.priority             = 300;
++        desc.match                = block_match;
++        desc.prepare              = block_prepare;
++        desc.destroy              = block_destroy;
++        desc.execute              = block_execute;
++        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
++    }
++}
++#endif
+diff --git a/src/core/cpu/registration.cpp b/src/core/cpu/registration.cpp
+index 16e13df..8600074 100644
+--- a/src/core/cpu/registration.cpp
++++ b/src/core/cpu/registration.cpp
+@@ -8,6 +8,8 @@ namespace sd_cpu {
+         register_w4(device);
+         register_rope(device);
+         register_modulate(device);
++        register_dit_block(device);
++        register_conv_block(device);
+     }
+ 
+ }
+diff --git a/src/core/cpu/registration.h b/src/core/cpu/registration.h
+index 77f4bac..6ab33b0 100644
+--- a/src/core/cpu/registration.h
++++ b/src/core/cpu/registration.h
+@@ -8,6 +8,8 @@ namespace sd_cpu {
+     void register_extensions(ggml_backend_dev_t device);
+     void register_rope(ggml_backend_dev_t device);
+     void register_modulate(ggml_backend_dev_t device);
++    void register_dit_block(ggml_backend_dev_t device);
++    void register_conv_block(ggml_backend_dev_t device);
+     void register_i8(ggml_backend_dev_t device);
+     void register_w4(ggml_backend_dev_t device);
+ }
+diff --git a/src/core/ggml_extensions.h b/src/core/ggml_extensions.h
+index 65f6aa5..ca3e97f 100644
+--- a/src/core/ggml_extensions.h
++++ b/src/core/ggml_extensions.h
+@@ -3,6 +3,8 @@
+ 
+ #include "ggml-backend.h"
+ 
++// whether convolutions of a decoder run as one operation on this CPU, without the buffer im2col needs
++bool sd_ggml_has_conv_block();
+ void sd_ggml_register_extensions(ggml_backend_t backend);
+ void sd_ggml_rotate_convrot(float* values, int64_t width, int group);
+ 
+diff --git a/src/core/png_writer.cpp b/src/core/png_writer.cpp
+new file mode 100644
+index 0000000..d5bbc53
+--- /dev/null
++++ b/src/core/png_writer.cpp
+@@ -0,0 +1,404 @@
++#include "core/png_writer.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++
++namespace {
++    // ---- checksums
++    struct CRC {
++        uint32_t t[8][256];
++        CRC() {
++            for (uint32_t i = 0; i < 256; i++) {
++                uint32_t c = i;
++                for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
++                t[0][i] = c;
++            }
++            for (int s = 1; s < 8; s++)
++                for (int i = 0; i < 256; i++) t[s][i] = t[0][t[s - 1][i] & 255] ^ (t[s - 1][i] >> 8);
++        }
++        uint32_t of(const uint8_t* p, size_t n) const {
++            uint32_t c = ~0u;
++            for (; n >= 8; n -= 8, p += 8) {
++                const uint32_t a = c ^ (p[0] | p[1] << 8 | p[2] << 16 | uint32_t(p[3]) << 24);
++                c = t[7][a & 255] ^ t[6][a >> 8 & 255] ^ t[5][a >> 16 & 255] ^ t[4][a >> 24] ^ t[3][p[4]] ^ t[2][p[5]] ^ t[1][p[6]] ^ t[0][p[7]];
++            }
++            for (; n; n--, p++) c = t[0][(c ^ *p) & 255] ^ (c >> 8);
++            return ~c;
++        }
++    };
++
++    struct Adler {
++        uint32_t a = 1, b = 0;
++        size_t n = 0;
++        void of(const uint8_t* p, size_t count) {
++            n = count;
++            while (count) {
++                const size_t k = std::min<size_t>(count, 5552);
++                for (size_t i = 0; i < k; i++) {
++                    a += p[i];
++                    b += a;
++                }
++                a %= 65521;
++                b %= 65521;
++                p += k;
++                count -= k;
++            }
++        }
++        void join(const Adler& next) {  // this, then next
++            const uint64_t len = next.n % 65521;
++            b                  = static_cast<uint32_t>((b + next.b + len * (a + 65521 - 1)) % 65521);
++            a                  = (a + next.a + 65521 - 1) % 65521;
++            n += next.n;
++        }
++    };
++
++    // ---- deflate
++    struct Bits {
++        std::vector<uint8_t>& out;
++        uint64_t buffer = 0;
++        int count       = 0;
++        void put(uint32_t value, int bits) {
++            buffer |= uint64_t(value) << count;
++            count += bits;
++            while (count >= 8) {
++                out.push_back(static_cast<uint8_t>(buffer));
++                buffer >>= 8;
++                count -= 8;
++            }
++        }
++        void align() {
++            if (count) put(0, 8 - count);
++        }
++    };
++
++    // Code lengths (at most `limit`) and codes, bits in the order deflate writes them
++    template <size_t N>
++    struct Huffman {
++        std::array<uint8_t, N> length{};
++        std::array<uint16_t, N> code{};
++
++        void build(const std::array<uint32_t, N>& freq, int limit) {
++            std::vector<std::pair<uint32_t, int>> leaves;
++            for (size_t i = 0; i < N; i++)
++                if (freq[i]) leaves.emplace_back(freq[i], static_cast<int>(i));
++            length.fill(0);
++            if (leaves.size() == 1) {
++                length[leaves[0].second] = 1;
++            } else if (!leaves.empty()) {
++                std::sort(leaves.begin(), leaves.end());
++                // two queues: the leaves, and the inner nodes in the order they are made
++                const int n = static_cast<int>(leaves.size());
++                std::vector<uint64_t> weight(2 * n);
++                std::vector<int> parent(2 * n);
++                for (int i = 0; i < n; i++) weight[i] = leaves[i].first;
++                int leaf = 0, inner = n;
++                for (int next = n; next < 2 * n - 1; next++) {
++                    int pick[2];
++                    for (int& k : pick) k = leaf < n && (inner >= next || weight[leaf] <= weight[inner]) ? leaf++ : inner++;
++                    weight[next]    = weight[pick[0]] + weight[pick[1]];
++                    parent[pick[0]] = parent[pick[1]] = next;
++                }
++                std::vector<int> depth(2 * n);
++                std::array<int, 64> per_length{};
++                for (int i = 2 * n - 3; i >= 0; i--) {
++                    depth[i] = depth[parent[i]] + 1;
++                    if (i < n) per_length[std::min(depth[i], limit)]++;
++                }
++                // too long codes were cut to the limit: make room by lengthening shorter ones
++                int64_t total = 0;
++                for (int l = 1; l <= limit; l++) total += int64_t(per_length[l]) << (limit - l);
++                while (total > int64_t(1) << limit) {
++                    int l = limit - 1;
++                    while (!per_length[l]) l--;
++                    per_length[l]--;
++                    per_length[l + 1] += 2;
++                    per_length[limit]--;
++                    total--;
++                }
++                int at = 0;  // the rarest symbols take the longest codes
++                for (int l = limit; l > 0; l--)
++                    for (int k = per_length[l]; k > 0; k--) length[leaves[at++].second] = static_cast<uint8_t>(l);
++            }
++            std::array<int, 17> next{}, seen{};
++            for (auto l : length) seen[l]++;
++            seen[0] = 0;
++            for (int l = 1; l <= 16; l++) next[l] = (next[l - 1] + seen[l - 1]) << 1;
++            for (size_t i = 0; i < N; i++) {
++                uint32_t c = length[i] ? next[length[i]]++ : 0, r = 0;
++                for (int k = 0; k < length[i]; k++) r |= (c >> k & 1) << (length[i] - 1 - k);
++                code[i] = static_cast<uint16_t>(r);
++            }
++        }
++    };
++
++    struct Tables {
++        uint8_t length_symbol[259];                 // of a match of this length, minus 257
++        uint16_t length_base[29];
++        uint8_t length_extra[29];
++        uint16_t distance_base[30];
++        uint8_t distance_extra[30];
++        Tables() {
++            int base = 3;
++            for (int i = 0; i < 28; i++) {
++                length_extra[i] = static_cast<uint8_t>(i < 8 ? 0 : i / 4 - 1);
++                length_base[i]  = static_cast<uint16_t>(base);
++                for (int k = 0; k < 1 << length_extra[i] && base < 259; k++) length_symbol[base++] = static_cast<uint8_t>(i);
++            }
++            length_base[28]    = 258;
++            length_extra[28]   = 0;
++            length_symbol[258] = 28;
++            base = 1;
++            for (int i = 0; i < 30; i++) {
++                distance_extra[i] = static_cast<uint8_t>(i < 4 ? 0 : i / 2 - 1);
++                distance_base[i]  = static_cast<uint16_t>(base);
++                base += 1 << distance_extra[i];
++            }
++        }
++        int distance_symbol(uint32_t d) const {
++            if (d <= 4) return static_cast<int>(d) - 1;
++            const uint32_t v = d - 1;
++            int log = 31;
++            while (!(v >> log)) log--;
++            return 2 * log + static_cast<int>(v >> (log - 1) & 1);
++        }
++    };
++
++    const Tables& tables() {
++        static const Tables t;
++        return t;
++    }
++
++    void write_block(Bits& out, const std::vector<uint32_t>& symbols, bool last) {  // a literal, or length << 16 | distance
++        const auto& t = tables();
++        std::array<uint32_t, 286> lit{};
++        std::array<uint32_t, 30> dist{};
++        for (uint32_t s : symbols) {
++            if (s < 256) {
++                lit[s]++;
++            } else {
++                lit[257 + t.length_symbol[s >> 16]]++;
++                dist[t.distance_symbol(s & 0xFFFF)]++;
++            }
++        }
++        lit[256] = 1;
++        if (std::all_of(dist.begin(), dist.end(), [](uint32_t f) { return f == 0; })) dist[0] = 1;
++        Huffman<286> lh;
++        Huffman<30> dh;
++        lh.build(lit, 15);
++        dh.build(dist, 15);
++        int n_lit = 286, n_dist = 30;
++        while (n_lit > 257 && !lh.length[n_lit - 1]) n_lit--;
++        while (n_dist > 1 && !dh.length[n_dist - 1]) n_dist--;
++
++        // the code lengths, with repeats, in a Huffman code of their own
++        std::vector<uint8_t> all(lh.length.begin(), lh.length.begin() + n_lit);
++        all.insert(all.end(), dh.length.begin(), dh.length.begin() + n_dist);
++        std::vector<std::pair<uint8_t, uint8_t>> runs;  // symbol, value of its extra bits
++        for (size_t i = 0; i < all.size();) {
++            size_t n = 1;
++            while (i + n < all.size() && all[i + n] == all[i]) n++;
++            i += n;
++            const uint8_t v = all[i - 1];
++            if (v == 0) {
++                for (; n >= 11; n -= std::min<size_t>(n, 138)) runs.emplace_back(uint8_t(18), static_cast<uint8_t>(std::min<size_t>(n, 138) - 11));
++                if (n >= 3) {
++                    runs.emplace_back(uint8_t(17), static_cast<uint8_t>(n - 3));
++                    n = 0;
++                }
++            } else {
++                runs.emplace_back(v, uint8_t(0));
++                n--;
++                for (; n >= 3; n -= std::min<size_t>(n, 6)) runs.emplace_back(uint8_t(16), static_cast<uint8_t>(std::min<size_t>(n, 6) - 3));
++            }
++            for (; n; n--) runs.emplace_back(v, uint8_t(0));
++        }
++        std::array<uint32_t, 19> freq{};
++        for (const auto& r : runs) freq[r.first]++;
++        Huffman<19> ch;
++        ch.build(freq, 7);
++        static const uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
++        int n_code                     = 19;
++        while (n_code > 4 && !ch.length[order[n_code - 1]]) n_code--;
++
++        out.put(last ? 1 : 0, 1);
++        out.put(2, 2);
++        out.put(n_lit - 257, 5);
++        out.put(n_dist - 1, 5);
++        out.put(n_code - 4, 4);
++        for (int i = 0; i < n_code; i++) out.put(ch.length[order[i]], 3);
++        for (const auto& r : runs) {
++            out.put(ch.code[r.first], ch.length[r.first]);
++            if (r.first >= 16) out.put(r.second, r.first == 16 ? 2 : r.first == 17 ? 3 : 7);
++        }
++        for (uint32_t s : symbols) {
++            if (s < 256) {
++                out.put(lh.code[s], lh.length[s]);
++            } else {
++                const uint32_t len = s >> 16, d = s & 0xFFFF;
++                const int ls = t.length_symbol[len], ds = t.distance_symbol(d);
++                out.put(lh.code[257 + ls], lh.length[257 + ls]);
++                out.put(len - t.length_base[ls], t.length_extra[ls]);
++                out.put(dh.code[ds], dh.length[ds]);
++                out.put(d - t.distance_base[ds], t.distance_extra[ds]);
++            }
++        }
++        out.put(lh.code[256], lh.length[256]);
++    }
++
++    void deflate(const uint8_t* p, size_t n, bool last, std::vector<uint8_t>& bytes) {
++        Bits out{bytes};
++        std::vector<int32_t> head(1 << 15, -1);
++        std::vector<uint32_t> symbols;
++        symbols.reserve(1 << 16);
++        const auto load = [&](size_t i) {
++            uint32_t v;
++            std::memcpy(&v, p + i, 4);
++            return v;
++        };
++        for (size_t i = 0; i < n;) {
++            size_t length = 0, distance = 0;
++            if (i + 4 <= n) {
++                const uint32_t v = load(i);
++                int32_t& h       = head[(v * 2654435761u) >> 17];
++                if (h >= 0 && i - h <= 32768 && load(h) == v) {
++                    const size_t most = std::min<size_t>(258, n - i);
++                    distance          = i - h;
++                    length            = 4;
++                    while (length < most && p[h + length] == p[i + length]) length++;
++                }
++                h = static_cast<int32_t>(i);
++            }
++            // a distance of 32768 does not fit beside the length in 32 bits
++            if (length >= 4 && distance < 32768) {
++                symbols.push_back(static_cast<uint32_t>(length << 16 | distance));
++                i += length;
++            } else {
++                symbols.push_back(p[i++]);
++            }
++            if (symbols.size() == 1 << 16) {
++                write_block(out, symbols, false);
++                symbols.clear();
++            }
++        }
++        write_block(out, symbols, last);
++        if (!last) {  // an empty stored block: the next strip starts at a whole byte
++            out.put(0, 3);
++            out.align();
++            for (uint8_t b : {0, 0, 0xFF, 0xFF}) bytes.push_back(b);
++        }
++        out.align();
++    }
++
++    // ---- filters
++    inline uint8_t paeth(int a, int b, int c) {
++        const int p = a + b - c, pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
++        return static_cast<uint8_t>(pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
++    }
++
++    // `up` is the row above, or zeros; x[-1] stands for the pixel to the left: rows are given with `channels` zeros before them
++    void filter(int type, const uint8_t* x, const uint8_t* up, int n, int channels, uint8_t* o) {
++        const uint8_t *a = x - channels, *c = up - channels;
++        switch (type) {
++            case 0: std::memcpy(o, x, n); break;
++            case 1: for (int i = 0; i < n; i++) o[i] = static_cast<uint8_t>(x[i] - a[i]); break;
++            case 2: for (int i = 0; i < n; i++) o[i] = static_cast<uint8_t>(x[i] - up[i]); break;
++            case 3: for (int i = 0; i < n; i++) o[i] = static_cast<uint8_t>(x[i] - ((a[i] + up[i]) >> 1)); break;
++            default: for (int i = 0; i < n; i++) o[i] = static_cast<uint8_t>(x[i] - paeth(a[i], up[i], c[i])); break;
++        }
++    }
++
++    uint32_t cost(const uint8_t* o, int n) {
++        uint32_t s = 0;
++        for (int i = 0; i < n; i++) s += static_cast<uint32_t>(std::abs(static_cast<int8_t>(o[i])));
++        return s;
++    }
++
++    void put32(std::vector<uint8_t>& v, uint32_t x) {
++        for (int s = 24; s >= 0; s -= 8) v.push_back(static_cast<uint8_t>(x >> s));
++    }
++}  // namespace
++
++std::vector<uint8_t> sd_encode_png(const uint8_t* pixels, int width, int height, int channels, int threads) {
++    static const CRC crc;
++    tables();
++    const int n = width * channels;
++    if (threads <= 0) threads = static_cast<int>(std::min(16u, std::max(1u, std::thread::hardware_concurrency() / 2)));
++    // strips of at least 64 KB: a smaller one would lose too much by starting anew
++    const int strips = std::max(1, std::min({height, 2 * threads, static_cast<int>(size_t(n) * height / 65536)}));
++    threads          = std::min(threads, strips);
++
++    struct Strip {
++        std::vector<uint8_t> data;  // of the IDAT chunk
++        uint32_t crc = 0;
++        Adler adler;
++    };
++    std::vector<Strip> done(strips);
++    std::atomic<int> next{0};
++    const auto work = [&] {
++        std::vector<uint8_t> raw, best(n), row(n), above(n + channels), current(n + channels);
++        for (int s; (s = next.fetch_add(1)) < strips;) {
++            const int y0 = static_cast<int>(int64_t(height) * s / strips), y1 = static_cast<int>(int64_t(height) * (s + 1) / strips);
++            raw.clear();
++            raw.reserve(size_t(n + 1) * (y1 - y0));
++            std::fill(above.begin(), above.end(), uint8_t(0));
++            if (y0) std::memcpy(above.data() + channels, pixels + size_t(y0 - 1) * n, n);
++            for (int y = y0; y < y1; y++) {
++                std::memcpy(current.data() + channels, pixels + size_t(y) * n, n);
++                int type        = 0;
++                uint32_t lowest = ~0u;
++                for (int f = 0; f < 5; f++) {
++                    filter(f, current.data() + channels, above.data() + channels, n, channels, row.data());
++                    const uint32_t c = cost(row.data(), n);
++                    if (c < lowest) {
++                        lowest = c;
++                        type   = f;
++                        best.swap(row);
++                    }
++                }
++                raw.push_back(static_cast<uint8_t>(type));
++                raw.insert(raw.end(), best.begin(), best.end());
++                above.swap(current);
++            }
++            auto& d = done[s];
++            d.adler.of(raw.data(), raw.size());
++            d.data = {'I', 'D', 'A', 'T'};
++            d.data.reserve(raw.size());
++            if (s == 0) d.data.insert(d.data.end(), {0x78, 0x5E});
++            deflate(raw.data(), raw.size(), s + 1 == strips, d.data);
++            if (s + 1 < strips) d.crc = crc.of(d.data.data(), d.data.size());
++        }
++    };
++    std::vector<std::thread> pool;
++    for (int i = 1; i < threads; i++) pool.emplace_back(work);
++    work();
++    for (auto& t : pool) t.join();
++
++    Adler sum = done[0].adler;
++    for (int s = 1; s < strips; s++) sum.join(done[s].adler);
++    put32(done.back().data, sum.b << 16 | sum.a);
++    done.back().crc = crc.of(done.back().data.data(), done.back().data.size());
++
++    std::vector<uint8_t> out = {137, 80, 78, 71, 13, 10, 26, 10};
++    size_t total             = 64;
++    for (const auto& d : done) total += d.data.size() + 8;
++    out.reserve(total);
++    const auto chunk = [&](const std::vector<uint8_t>& data, uint32_t c) {
++        put32(out, static_cast<uint32_t>(data.size() - 4));
++        out.insert(out.end(), data.begin(), data.end());
++        put32(out, c);
++    };
++    static const uint8_t color[5] = {0, 0, 4, 2, 6};
++    std::vector<uint8_t> head     = {'I', 'H', 'D', 'R'};
++    put32(head, static_cast<uint32_t>(width));
++    put32(head, static_cast<uint32_t>(height));
++    head.insert(head.end(), {8, color[channels], 0, 0, 0});
++    chunk(head, crc.of(head.data(), head.size()));
++    for (const auto& d : done) chunk(d.data, d.crc);
++    const std::vector<uint8_t> end = {'I', 'E', 'N', 'D'};
++    chunk(end, crc.of(end.data(), end.size()));
++    return out;
++}
+diff --git a/src/core/png_writer.h b/src/core/png_writer.h
+new file mode 100644
+index 0000000..f1888de
+--- /dev/null
++++ b/src/core/png_writer.h
+@@ -0,0 +1,11 @@
++#ifndef __SD_CORE_PNG_WRITER_H__
++#define __SD_CORE_PNG_WRITER_H__
++
++#include <cstdint>
++#include <vector>
++
++// An 8-bit picture (1 to 4 channels, rows without gaps) as a PNG file. Strips of rows are filtered and compressed on
++// several threads; every strip becomes an IDAT chunk of its own.
++std::vector<uint8_t> sd_encode_png(const uint8_t* pixels, int width, int height, int channels, int threads = 0);
++
++#endif  // __SD_CORE_PNG_WRITER_H__
+diff --git a/src/core/util.cpp b/src/core/util.cpp
+index 1ef86e4..304e184 100644
+--- a/src/core/util.cpp
++++ b/src/core/util.cpp
+@@ -1,5 +1,6 @@
+ #include "core/util.h"
+ #include <algorithm>
++#include <atomic>
+ #include <cctype>
+ #include <cmath>
+ #include <codecvt>
+@@ -242,13 +243,52 @@ static MmapFlags get_mmap_flags() {
+     return result;
+ }
+ 
++#ifdef __linux__
++#ifndef MADV_POPULATE_READ
++#define MADV_POPULATE_READ 22
++#endif
++
++static size_t available_memory() {
++    size_t kb = 0;
++    if (FILE* f = fopen("/proc/meminfo", "r")) {
++        char line[128];
++        while (fgets(line, sizeof(line), f)) {
++            if (sscanf(line, "MemAvailable: %zu kB", &kb) == 1)
++                break;
++        }
++        fclose(f);
++    }
++    return kb * 1024;
++}
++#endif
++
+ class MmapWrapperImpl : public MmapWrapper {
+ public:
+     MmapWrapperImpl(void* data, size_t size, int fd)
+-        : MmapWrapper(data, size), fd_(fd) {}
++        : MmapWrapper(data, size), fd_(fd) {
++#ifdef __linux__
++        // Where there is plenty of memory, have the pages of a large file ready before the first step asks for them:
++        // a thread maps them while the prompt is being read. Kernels before 5.14 refuse; then nothing changes.
++        constexpr size_t large = size_t(64) << 20, room = size_t(3) << 30;
++        roomy_ = size_ >= large && available_memory() > size_ + room;
++        if (roomy_) {
++            populate_ = std::thread([this] {
++                constexpr size_t piece = size_t(32) << 20;
++                for (size_t at = 0; at < size_ && !stop_; at += piece) {
++                    if (madvise(static_cast<char*>(data_) + at, std::min(piece, size_ - at), MADV_POPULATE_READ) != 0)
++                        break;
++                }
++            });
++        }
++#endif
++    }
+ 
+     ~MmapWrapperImpl() override {
+ #ifdef __linux__
++        stop_ = true;
++        if (populate_.joinable())
++            populate_.join();
++
+         auto cfg_flags = get_mmap_flags();
+ 
+         // Drop the kernel pagecache pages for this file. madvise(DONTNEED)
+@@ -262,6 +302,15 @@ public:
+             madvise(data_, size_, MADV_DONTNEED);
+             posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+         }
++#endif
++#ifdef __linux__
++        if (roomy_) {  // taking a large mapping apart takes a while: nobody has to wait for it
++            std::thread([data = data_, size = size_, fd = fd_] {
++                munmap(data, size);
++                close(fd);
++            }).detach();
++            return;
++        }
+ #endif
+         munmap(data_, size_);
+         close(fd_);
+@@ -269,6 +318,11 @@ public:
+ 
+ private:
+     int fd_;
++#ifdef __linux__
++    bool roomy_ = false;
++    std::atomic<bool> stop_{false};
++    std::thread populate_;
++#endif
+ };
+ 
+ std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, bool writable) {
+diff --git a/src/dgl/ops/image.cpp b/src/dgl/ops/image.cpp
+index be40bd9..b4c9caf 100644
+--- a/src/dgl/ops/image.cpp
++++ b/src/dgl/ops/image.cpp
+@@ -1,5 +1,6 @@
+ #include "dgl/ops/image.h"
+ #include "api/metadata.h"
++#include "core/png_writer.h"
+ #include "core/file_access.h"
+ #include "core/ggml_tensor_utils.h"
+ #include "dgl/ops/media_encoding.h"
+@@ -304,7 +305,7 @@ namespace sd::dgl::ops {
+         const bool ok         = format == "jpeg"
+                                     ? stbi_write_jpg_to_func(append, &bytes, image.width, image.height, image.channel, image.data, quality) &&
+                                           sd::metadata::embed_jpeg_metadata(bytes, metadata, parameters)
+-                                    : stbi_write_png_to_func(append, &bytes, image.width, image.height, image.channel, image.data, image.width * image.channel) &&
++                                    : !(bytes = sd_encode_png(image.data, image.width, image.height, image.channel)).empty() &&
+                                           sd::metadata::embed_png_metadata(bytes, metadata, parameters);
+         if (!ok)
+             throw std::runtime_error("cannot encode image or generation metadata");
+diff --git a/src/model/diffusion/anima.hpp b/src/model/diffusion/anima.hpp
+index 1a4a6f1..cf77b0a 100644
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -1092,7 +1092,7 @@ namespace Anima {
+             }
+             auto& adapter = *snapref_adapter_;
+             if (!snapref_tgt_.loaded() || snapref_tgt_type_ != tgt_type) {
+-                if (!snapref_tgt_.load(adapter, "tgt", int(config.num_layers), tgt_type, -1)) {
++                if (!snapref_tgt_.load(adapter, "tgt", int(config.num_layers), tgt_type, -1, n_threads)) {
+                     return {};
+                 }
+                 snapref_tgt_type_ = tgt_type;
+@@ -1155,7 +1155,7 @@ namespace Anima {
+                 const int64_t t0 = ggml_time_ms();
+                 SnapRefStreamWeights ref_lora;
+                 const int row = adapter.mode_row(sp.mode);
+-                if (!ref_lora.load(adapter, "ref", int(config.num_layers), snapref_lora_type(sp.ref_lora_type), row)) {
++                if (!ref_lora.load(adapter, "ref", int(config.num_layers), snapref_lora_type(sp.ref_lora_type), row, n_threads)) {
+                     return {};
+                 }
+                 LOG_INFO("SnapRef: reference LoRA loaded (%s, %.1f MB)", ggml_type_name(snapref_lora_type(sp.ref_lora_type)), ref_lora.bytes / 1048576.0);
+diff --git a/src/model/diffusion/anima_lowmem.hpp b/src/model/diffusion/anima_lowmem.hpp
+index 0b7ff3d..a371c4b 100644
+--- a/src/model/diffusion/anima_lowmem.hpp
++++ b/src/model/diffusion/anima_lowmem.hpp
+@@ -76,6 +76,8 @@ namespace Anima {
+     };
+ 
+     struct LowMemState {
++        static constexpr size_t ROOMY = size_t(2) << 30;  // with this much to spare nothing is given back
++
+         std::unordered_map<uint64_t, sd::Tensor<float>> contexts;
+         std::unordered_map<uint64_t, sd::Tensor<float>> sinks;  // of the padding left out of a context
+         std::map<float, sd::Tensor<float>> tables;
+@@ -134,8 +136,9 @@ namespace Anima {
+                 total += n;
+                 largest = std::max(largest, n);
+             }
+-            LowMemStream::advise(once, MADV_PAGEOUT);
+             size_t avail = available_mb();
++            // Only where memory is short: elsewhere the next image would have to read them from the disk again
++            if (avail < SIZE_MAX / 1048576 && avail * 1048576 < total + ROOMY) LowMemStream::advise(once, MADV_PAGEOUT);
+             if (avail < SIZE_MAX / 1048576) avail -= std::min(avail, reserved_bytes / 1048576);  // read in every step as well
+             stream.streamed.assign(num_layers, 0);
+             stream.next.assign(num_layers, -1);
+@@ -155,7 +158,7 @@ namespace Anima {
+                 for (int i = 0; i < num_layers; i++) stream.tags.push_back({&stream, i});
+                 stream.on = true;
+             }
+-            LOG_INFO("Anima low memory: %.0f MB computed once and released, %.0f MB for sampling, %d of %d blocks streamed",
++            LOG_INFO("Anima low memory: %.0f MB computed once, %.0f MB for sampling, %d of %d blocks streamed",
+                      once_bytes / 1048576.0, total / 1048576.0, n_stream, num_layers);
+ #endif
+         }
+diff --git a/src/model/diffusion/anima_snapref.hpp b/src/model/diffusion/anima_snapref.hpp
+index 3c31ab8..14a6b87 100644
+--- a/src/model/diffusion/anima_snapref.hpp
++++ b/src/model/diffusion/anima_snapref.hpp
+@@ -14,6 +14,8 @@
+ // the target tokens attend to [reference K/V ; their own K/V] and the adapter's "tgt" LoRA is on.
+ // This file reads the adapter (anima_ref_kv/1 safetensors) and holds its LoRA matrices.
+ 
++#include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+@@ -22,6 +24,7 @@
+ #include <map>
+ #include <memory>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #if defined(__linux__)
+@@ -344,7 +347,7 @@ namespace Anima {
+         bool loaded() const { return buffer_ != nullptr; }
+ 
+         // type: GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 or GGML_TYPE_Q8_0.
+-        bool load(const SnapRefAdapter& adapter, const std::string& stream, int num_blocks, ggml_type type, int mode_row) {
++        bool load(const SnapRefAdapter& adapter, const std::string& stream, int num_blocks, ggml_type type, int mode_row, int n_threads = 1) {
+             release();
+             static const std::vector<std::pair<std::string, SnapRefLora SnapRefBlockLora::*>> targets = {
+                 {"self_attn.q_proj", &SnapRefBlockLora::self_q},
+@@ -415,32 +418,46 @@ namespace Anima {
+                 return false;
+             }
+             bytes = ggml_backend_buffer_get_size(buffer_);
+-            std::vector<float> values;
+-            std::vector<uint8_t> converted;
+-            for (const auto& p : pending) {
+-                if (!adapter.read_f32(p.name, values)) {
+-                    release();
+-                    return false;
+-                }
+-                const int64_t ne0 = p.tensor->ne[0], ne1 = p.tensor->ne[1];
+-                converted.resize(ggml_nbytes(p.tensor));
+-                switch (p.tensor->type) {
+-                    case GGML_TYPE_F32:
+-                        memcpy(converted.data(), values.data(), converted.size());
+-                        break;
+-                    case GGML_TYPE_F16:
+-                        ggml_fp32_to_fp16_row(values.data(), reinterpret_cast<ggml_fp16_t*>(converted.data()), ne0 * ne1);
+-                        break;
+-                    case GGML_TYPE_BF16:
+-                        ggml_fp32_to_bf16_row(values.data(), reinterpret_cast<ggml_bf16_t*>(converted.data()), ne0 * ne1);
+-                        break;
+-                    default:
+-                        ggml_quantize_chunk(p.tensor->type, values.data(), converted.data(), 0, ne1, ne0, nullptr);
+-                        break;
++            std::atomic<size_t> next{0};
++            std::atomic<bool> ok{true};
++            const auto convert = [&] {
++                std::vector<float> values;
++                std::vector<uint8_t> converted;
++                for (size_t i; ok && (i = next++) < pending.size();) {
++                    const auto& p = pending[i];
++                    if (!adapter.read_f32(p.name, values)) {
++                        ok = false;
++                        return;
++                    }
++                    const int64_t ne0 = p.tensor->ne[0], ne1 = p.tensor->ne[1];
++                    converted.resize(ggml_nbytes(p.tensor));
++                    switch (p.tensor->type) {
++                        case GGML_TYPE_F32:
++                            memcpy(converted.data(), values.data(), converted.size());
++                            break;
++                        case GGML_TYPE_F16:
++                            ggml_fp32_to_fp16_row(values.data(), reinterpret_cast<ggml_fp16_t*>(converted.data()), ne0 * ne1);
++                            break;
++                        case GGML_TYPE_BF16:
++                            ggml_fp32_to_bf16_row(values.data(), reinterpret_cast<ggml_bf16_t*>(converted.data()), ne0 * ne1);
++                            break;
++                        default:
++                            ggml_quantize_chunk(p.tensor->type, values.data(), converted.data(), 0, ne1, ne0, nullptr);
++                            break;
++                    }
++                    ggml_backend_tensor_set(p.tensor, converted.data(), 0, converted.size());
+                 }
+-                ggml_backend_tensor_set(p.tensor, converted.data(), 0, converted.size());
++            };
++            std::vector<std::thread> helpers;  // every one of them needs up to 7 MB
++            for (int i = 1; i < std::min(n_threads, 8); i++) helpers.emplace_back(convert);
++            convert();
++            for (auto& t : helpers) t.join();
++            if (!ok) {
++                release();
++                return false;
+             }
+             if (mode_embed) {
++                std::vector<float> values;
+                 std::vector<int64_t> shape;
+                 if (!adapter.read_f32("anima_ref_kv.mode_embed", values, &shape)) {
+                     release();
+diff --git a/src/model/vae/tae.hpp b/src/model/vae/tae.hpp
+index 56405a4..123788f 100644
+--- a/src/model/vae/tae.hpp
++++ b/src/model/vae/tae.hpp
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include "core/ggml_extensions.h"
+ #include "core/ggml_extend.h"
+ #include "core/ggml_runner.h"
+ #include "core/rng.hpp"
+@@ -221,6 +222,13 @@ public:
+         h = conv->forward(ctx, h);
+         return h;
+     }
++
++    int get_stride() const { return stride; }
++
++    // x: the channels of `stride` frames, joined
++    ggml_tensor* forward_joined(GGMLRunnerContext* ctx, ggml_tensor* x) {
++        return std::dynamic_pointer_cast<UnaryBlock>(blocks["conv"])->forward(ctx, x);
++    }
+ };
+ 
+ class TGrow : public UnaryBlock {
+@@ -407,6 +415,41 @@ public:
+         blocks[std::to_string(index)] = std::shared_ptr<GGMLBlock>(new Conv2d(hidden, z_channels, {3, 3}, {1, 1}, {1, 1}));
+     }
+ 
++    // A picture stands for t_downscale equal frames. As long as they stay equal, which is up to the first MemBlocks, one is
++    // computed. The MemBlocks work frame by frame, so that the zeros before the first one can be left out.
++    ggml_tensor* forward_picture(GGMLRunnerContext* ctx, ggml_tensor* z) {
++        if (patch_size > 1) {
++            z = patchify(ctx, z, patch_size, 1);
++        }
++        auto h = std::dynamic_pointer_cast<Conv2d>(blocks["0"])->forward(ctx, z);
++        std::vector<ggml_tensor*> frames(t_downscale, ggml_relu_inplace(ctx->ggml_ctx, h));
++        int index = 2;
++        for (int i = 0; i < num_layers; i++) {
++            auto pool = std::dynamic_pointer_cast<TPool>(blocks[std::to_string(index++)]);
++            auto conv = std::dynamic_pointer_cast<UnaryBlock>(blocks[std::to_string(index++)]);
++            std::vector<ggml_tensor*> next;
++            for (size_t t = 0; t < frames.size(); t += pool->get_stride()) {
++                if (t > 0 && std::equal(frames.begin() + t, frames.begin() + t + pool->get_stride(), frames.begin() + t - pool->get_stride())) {
++                    next.push_back(next.back());
++                    continue;
++                }
++                std::vector<ggml_tensor*> joined(frames.begin() + t, frames.begin() + t + pool->get_stride());
++                next.push_back(conv->forward(ctx, pool->forward_joined(ctx, ggml_ext_vec_concat(ctx, joined, 2))));
++            }
++            frames = next;
++            for (int j = 0; j < num_blocks; j++) {
++                auto block = std::dynamic_pointer_cast<MemBlock>(blocks[std::to_string(index++)]);
++                for (size_t t = 0; t < frames.size(); t++) {
++                    auto x    = frames[t];
++                    auto past = t ? frames[t - 1] : ggml_ext_zeros(ctx, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
++                    next[t]   = block->forward(ctx, x, past);
++                }
++                frames = next;
++            }
++        }
++        return std::dynamic_pointer_cast<Conv2d>(blocks[std::to_string(index)])->forward(ctx, ggml_ext_vec_concat(ctx, frames, 3));
++    }
++
+     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* z) override {
+         auto first_conv = std::dynamic_pointer_cast<Conv2d>(blocks["0"]);
+ 
+@@ -444,7 +487,8 @@ struct TAEBands {
+     static int64_t budget() {
+         static const int64_t bytes = [] {
+             const char* e = std::getenv("SD_TAE_BAND_MB");
+-            return int64_t(e != nullptr ? std::max(0, std::atoi(e)) : 64) << 20;
++            // where convolutions run without that buffer (src/core/cpu/conv_block.cpp) higher bands take no more memory
++            return int64_t(e != nullptr ? std::max(0, std::atoi(e)) : sd_ggml_has_conv_block() ? 256 : 64) << 20;
+         }();
+         return bytes;
+     }
+@@ -477,8 +521,8 @@ struct TAEBands {
+             const int64_t y0 = H * i / n, y1 = H * (i + 1) / n;
+             const int64_t a = std::max<int64_t>(0, y0 - halo), b = std::min(H, y1 + halo);
+             std::vector<ggml_tensor*> part;
+-            for (auto* t : in) part.push_back(t ? ggml_ext_slice(ctx, t, 1, a, b) : nullptr);
+-            outs.push_back(ggml_ext_slice(ctx, fn(fill(part)), 1, (y0 - a) * scale, (y1 - a) * scale));
++            for (auto* t : in) part.push_back(t ? ggml_ext_slice(ctx, t, 1, a, b, false) : nullptr);
++            outs.push_back(ggml_ext_slice(ctx, fn(fill(part)), 1, (y0 - a) * scale, (y1 - a) * scale, false));
+         }
+         return ggml_ext_vec_concat(ctx, outs, 1);
+     }
+@@ -794,14 +838,18 @@ public:
+         auto encoder = std::dynamic_pointer_cast<TinyVideoEncoder>(blocks["encoder"]);
+ 
+         int64_t num_frames = x->ne[3];
+-        if (num_frames % encoder->t_downscale) {
+-            // pad to multiple of encoder->t_downscale at the end
+-            auto last_frame = ggml_view_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], x->ne[2], 1, x->nb[1], x->nb[2], x->nb[3], (num_frames - 1) * x->nb[3]);
+-            for (int i = 0; i < encoder->t_downscale - num_frames % encoder->t_downscale; i++) {
+-                x = ggml_concat(ctx->ggml_ctx, x, last_frame, 3);
++        if (num_frames == 1 && sd_ggml_has_conv_block() && sd_backend_is_cpu(ctx->backend)) {
++            x = encoder->forward_picture(ctx, x);
++        } else {
++            if (num_frames % encoder->t_downscale) {
++                // pad to multiple of encoder->t_downscale at the end
++                auto last_frame = ggml_view_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], x->ne[2], 1, x->nb[1], x->nb[2], x->nb[3], (num_frames - 1) * x->nb[3]);
++                for (int i = 0; i < encoder->t_downscale - num_frames % encoder->t_downscale; i++) {
++                    x = ggml_concat(ctx->ggml_ctx, x, last_frame, 3);
++                }
+             }
++            x = encoder->forward(ctx, x);
+         }
+-        x = encoder->forward(ctx, x);
+         if (sd_version_is_wan(version) || sd_version_is_hunyuan_video(version) || sd_version_is_ltxav(version)) {
+             // (W, H, C, T) -> (W, H, T, C)
+             x = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 0, 1, 3, 2));
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index 8b54ec3..507c879 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1449,6 +1449,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+             });
+         }
+ 
++        int progress_wait_ms = 1;
+         while (log_progress) {
+             size_t current_idx = tensor_idx.load();
+             if (current_idx >= tensors_to_process.size() || failed) {
+@@ -1460,7 +1461,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                   static_cast<int>(total_tensors_to_process),
+                                   bytes_processed.load(),
+                                   elapsed_seconds);
+-            std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
++            // look again soon at first: mapped tensors are ready at once
++            std::this_thread::sleep_for(std::chrono::milliseconds(progress_wait_ms));
++            progress_wait_ms = std::min(progress_wait_ms * 2, total_tensors_to_process <= 4 ? 10 : 200);
+         }
+ 
+         for (auto& w : workers) {
+diff --git a/src/tokenizers/bpe_table.h b/src/tokenizers/bpe_table.h
+new file mode 100644
+index 0000000..6d1ed96
+--- /dev/null
++++ b/src/tokenizers/bpe_table.h
+@@ -0,0 +1,121 @@
++#ifndef __SD_TOKENIZERS_BPE_TABLE_H__
++#define __SD_TOKENIZERS_BPE_TABLE_H__
++
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++// The vocabulary of a merges file (one "first second" per line) in a few flat arrays, instead of a tree node and two
++// strings for every token: ready in milliseconds, a tenth of the memory, and nothing to take apart afterwards.
++class BPETable {
++    std::u32string text_;           // the tokens, one after the other
++    std::vector<uint32_t> begin_;   // token i is text_[begin_[i], begin_[i + 1])
++    std::vector<uint16_t> split_;   // the length of the first half of a merge
++    std::vector<int32_t> ids_;      // hash table by text: the token
++    std::vector<int32_t> ranks_;    // hash table by the two halves: the merge
++    int first_merge_ = 0;
++    uint32_t mask_   = 0;
++
++    static uint32_t hash(std::u32string_view s, uint32_t h = 2166136261u) {
++        for (char32_t c : s) h = (h ^ static_cast<uint32_t>(c)) * 16777619u;
++        return h ^ (h >> 15);
++    }
++
++    std::u32string_view text(int i) const {
++        return std::u32string_view(text_).substr(begin_[i], begin_[i + 1] - begin_[i]);
++    }
++
++    uint32_t pair_hash(std::u32string_view a, std::u32string_view b) const {
++        return hash(b, hash(a) * 31u + 7u);
++    }
++
++    void add(int id) {  // of two tokens with the same text the later one counts, as when assigning to a map
++        const auto s = text(id);
++        uint32_t i   = hash(s) & mask_;
++        while (ids_[i] >= 0 && text(ids_[i]) != s) i = (i + 1) & mask_;
++        ids_[i] = id;
++    }
++
++    void push(char32_t c) { text_.push_back(c); }
++    void end_token() { begin_.push_back(static_cast<uint32_t>(text_.size())); }
++
++public:
++    void build(const std::vector<std::u32string>& first_tokens, const std::string& merges_utf8, const std::vector<std::u32string>& last_tokens) {
++        text_.reserve(merges_utf8.size());
++        begin_ = {0};
++        for (const auto& t : first_tokens) {
++            text_ += t;
++            end_token();
++        }
++        first_merge_ = static_cast<int>(first_tokens.size());
++
++        const auto* p    = reinterpret_cast<const unsigned char*>(merges_utf8.data());
++        const auto* stop = p + merges_utf8.size();
++        size_t line      = text_.size();
++        int split        = -1;
++        while (p < stop) {
++            const unsigned char b = *p;
++            if (b == '\n') {
++                split_.push_back(static_cast<uint16_t>(split < 0 ? text_.size() - line : static_cast<size_t>(split)));
++                end_token();
++                line  = text_.size();
++                split = -1;
++                p++;
++            } else if (b == ' ' && split < 0) {
++                split = static_cast<int>(text_.size() - line);
++                p++;
++            } else {
++                const int n = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
++                char32_t c  = n == 1 ? b : b & (0xFF >> (n + 1));
++                for (int i = 1; i < n && p + i < stop; i++) c = (c << 6) | (p[i] & 0x3F);
++                push(c);
++                p += n;
++            }
++        }
++        text_.resize(line);  // a last line without its end does not count
++        for (const auto& t : last_tokens) {
++            text_ += t;
++            end_token();
++        }
++
++        uint32_t size = 1024;
++        while (size < begin_.size() * 2) size *= 2;
++        mask_ = size - 1;
++        ids_.assign(size, -1);
++        ranks_.assign(size, -1);
++        for (int i = 0; i < size_t_to_int(begin_.size() - 1); i++) add(i);
++        for (int r = 0; r < size_t_to_int(split_.size()); r++) {
++            const auto s = text(first_merge_ + r), a = s.substr(0, split_[r]), b = s.substr(split_[r]);
++            uint32_t i = pair_hash(a, b) & mask_;
++            while (ranks_[i] >= 0 && !(split_[ranks_[i]] == split_[r] && text(first_merge_ + ranks_[i]) == s)) i = (i + 1) & mask_;
++            ranks_[i] = r;
++        }
++    }
++
++    bool empty() const { return begin_.empty(); }
++    int tokens() const { return empty() ? 0 : static_cast<int>(begin_.size()) - 1; }
++    int merges() const { return static_cast<int>(split_.size()); }
++
++    // -1 when there is none
++    int id(std::u32string_view s) const {
++        uint32_t i = hash(s) & mask_;
++        while (ids_[i] >= 0 && text(ids_[i]) != s) i = (i + 1) & mask_;
++        return ids_[i];
++    }
++    int rank(std::u32string_view a, std::u32string_view b) const {
++        uint32_t i = pair_hash(a, b) & mask_;
++        while (ranks_[i] >= 0) {
++            const auto s = text(first_merge_ + ranks_[i]);
++            if (split_[ranks_[i]] == a.size() && s.size() == a.size() + b.size() && s.substr(0, a.size()) == a && s.substr(a.size()) == b) break;
++            i = (i + 1) & mask_;
++        }
++        return ranks_[i];
++    }
++    std::u32string token(int i) const { return std::u32string(text(i)); }
++
++private:
++    static int size_t_to_int(size_t n) { return static_cast<int>(n); }
++};
++
++#endif  // __SD_TOKENIZERS_BPE_TABLE_H__
+diff --git a/src/tokenizers/bpe_tokenizer.cpp b/src/tokenizers/bpe_tokenizer.cpp
+index ca86d65..bda9398 100644
+--- a/src/tokenizers/bpe_tokenizer.cpp
++++ b/src/tokenizers/bpe_tokenizer.cpp
+@@ -93,6 +93,22 @@ static std::set<std::pair<std::u32string, std::u32string>> get_pairs(const std::
+     return pairs;
+ }
+ 
++int BPETokenizer::rank_of(const std::pair<std::u32string, std::u32string>& pair) const {
++    if (!table.empty()) {
++        return table.rank(pair.first, pair.second);
++    }
++    const auto it = bpe_ranks.find(pair);
++    return it == bpe_ranks.end() ? -1 : it->second;
++}
++
++int BPETokenizer::id_of(const std::u32string& token) const {
++    if (!table.empty()) {
++        return table.id(token);
++    }
++    const auto it = encoder.find(token);
++    return it == encoder.end() ? -1 : it->second;
++}
++
+ std::vector<std::u32string> BPETokenizer::bpe(const std::u32string& token) const {
+     std::vector<std::u32string> word;
+ 
+@@ -108,23 +124,19 @@ std::vector<std::u32string> BPETokenizer::bpe(const std::u32string& token) const
+     }
+ 
+     while (true) {
+-        auto min_pair_iter = std::min_element(pairs.begin(),
+-                                              pairs.end(),
+-                                              [&](const std::pair<std::u32string, std::u32string>& a,
+-                                                  const std::pair<std::u32string, std::u32string>& b) {
+-                                                  if (bpe_ranks.find(a) == bpe_ranks.end()) {
+-                                                      return false;
+-                                                  } else if (bpe_ranks.find(b) == bpe_ranks.end()) {
+-                                                      return true;
+-                                                  }
+-                                                  return bpe_ranks.at(a) < bpe_ranks.at(b);
+-                                              });
+-
+-        const std::pair<std::u32string, std::u32string>& bigram = *min_pair_iter;
+-
+-        if (bpe_ranks.find(bigram) == bpe_ranks.end()) {
++        const std::pair<std::u32string, std::u32string>* best = nullptr;
++        int best_rank                                         = -1;
++        for (const auto& pair : pairs) {
++            const int rank = rank_of(pair);
++            if (rank >= 0 && (!best || rank < best_rank)) {
++                best      = &pair;
++                best_rank = rank;
++            }
++        }
++        if (!best) {
+             break;
+         }
++        const std::pair<std::u32string, std::u32string>& bigram = *best;
+ 
+         std::u32string first  = bigram.first;
+         std::u32string second = bigram.second;
+@@ -180,7 +192,7 @@ bool BPETokenizer::encode(const std::string& text, std::vector<int>& result, on_
+                     continue;
+                 }
+             }
+-            bpe_tokens.push_back(encoder[utf8_to_utf32(splited_text)]);
++            bpe_tokens.push_back(std::max(id_of(utf8_to_utf32(splited_text)), 0));
+             token_strs.push_back(splited_text);
+             continue;
+         }
+@@ -209,19 +221,16 @@ bool BPETokenizer::encode(const std::string& text, std::vector<int>& result, on_
+             }
+             auto bpe_strs = bpe(utf32_token);
+             for (auto bpe_str : bpe_strs) {
+-                int token_id;
+-                auto iter = encoder.find(bpe_str);
+-                if (iter != encoder.end()) {
+-                    token_id = iter->second;
+-                } else {
++                int token_id = id_of(bpe_str);
++                if (token_id < 0) {
+                     if (byte_fallback) {
+                         auto utf8_token_str = utf32_to_utf8(bpe_str);
+                         for (int i = 0; i < utf8_token_str.length(); i++) {
+                             unsigned char b = utf8_token_str[i];
+                             char hex_buf[16];
+                             snprintf(hex_buf, sizeof(hex_buf), "<0x%02X>", b);
+-                            iter     = encoder.find(utf8_to_utf32(hex_buf));
+-                            token_id = iter != encoder.end() ? iter->second : UNK_TOKEN_ID;
++                            token_id = id_of(utf8_to_utf32(hex_buf));
++                            if (token_id < 0) token_id = UNK_TOKEN_ID;
+                             bpe_tokens.push_back(token_id);
+                             token_strs.push_back(hex_buf);
+                         }
+@@ -248,5 +257,11 @@ bool BPETokenizer::encode(const std::string& text, std::vector<int>& result, on_
+ }
+ 
+ std::string BPETokenizer::decode_token(int token_id) const {
++    if (!table.empty()) {
++        if (token_id < 0 || token_id >= table.tokens()) {
++            throw std::out_of_range("token id");
++        }
++        return utf32_to_utf8(table.token(token_id));
++    }
+     return utf32_to_utf8(decoder.at(token_id));
+ }
+diff --git a/src/tokenizers/bpe_tokenizer.h b/src/tokenizers/bpe_tokenizer.h
+index 135dcfa..5393904 100644
+--- a/src/tokenizers/bpe_tokenizer.h
++++ b/src/tokenizers/bpe_tokenizer.h
+@@ -11,6 +11,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "bpe_table.h"
+ #include "core/regex.h"
+ #include "tokenizer.h"
+ 
+@@ -24,6 +25,7 @@ protected:
+     std::map<std::u32string, int> encoder;
+     std::map<int, std::u32string> decoder;
+     std::map<std::pair<std::u32string, std::u32string>, int> bpe_ranks;
++    BPETable table;  // takes the place of encoder, decoder and bpe_ranks when it is filled
+     int encoder_len     = 0;
+     int bpe_len         = 0;
+     bool byte_level_bpe = true;
+@@ -35,6 +37,8 @@ protected:
+     bool token_split(const std::string& text, std::vector<std::string>& tokens, std::string* error = nullptr) const;
+     std::vector<std::u32string> bpe(const std::u32string& token) const;
+     std::string decode_token(int token_id) const override;
++    int rank_of(const std::pair<std::u32string, std::u32string>& pair) const;  // -1: no such merge
++    int id_of(const std::u32string& token) const;                              // -1: no such token
+ 
+ public:
+     explicit BPETokenizer(const std::string& pattern);
+diff --git a/src/tokenizers/qwen2_tokenizer.cpp b/src/tokenizers/qwen2_tokenizer.cpp
+index a9f340f..0349d13 100644
+--- a/src/tokenizers/qwen2_tokenizer.cpp
++++ b/src/tokenizers/qwen2_tokenizer.cpp
+@@ -10,39 +10,17 @@ void Qwen2Tokenizer::load_from_merges(const std::string& merges_utf8_str) {
+         byte_decoder[pair.second] = pair.first;
+     }
+ 
+-    std::vector<std::u32string> merges = split_utf32(merges_utf8_str);
+-    LOG_DEBUG("merges size %zu", merges.size());
+-    std::vector<std::pair<std::u32string, std::u32string>> merge_pairs;
+-    for (const auto& merge : merges) {
+-        size_t space_pos = merge.find(' ');
+-        merge_pairs.emplace_back(merge.substr(0, space_pos), merge.substr(space_pos + 1));
+-    }
+-
+-    std::vector<std::u32string> tokens;
++    std::vector<std::u32string> bytes, specials;
+     for (const auto& pair : byte_unicode_pairs) {
+-        tokens.push_back(pair.second);
+-    }
+-    for (const auto& merge : merge_pairs) {
+-        tokens.push_back(merge.first + merge.second);
++        bytes.push_back(pair.second);
+     }
+     for (auto& special_token : special_tokens) {
+-        tokens.push_back(utf8_to_utf32(special_token));
+-    }
+-
+-    int i = 0;
+-    for (const auto& token : tokens) {
+-        encoder[token] = i;
+-        decoder[i]     = token;
+-        i++;
+-    }
+-    encoder_len = i;
+-    LOG_DEBUG("vocab size: %d", encoder_len);
+-
+-    int rank = 0;
+-    for (const auto& merge : merge_pairs) {
+-        bpe_ranks[merge] = rank++;
++        specials.push_back(utf8_to_utf32(special_token));
+     }
+-    bpe_len = rank;
++    table.build(bytes, merges_utf8_str, specials);
++    encoder_len = table.tokens();
++    bpe_len     = table.merges();
++    LOG_DEBUG("vocab size: %d, merges size %d", encoder_len, bpe_len);
+ }
+ 
+ static const std::vector<std::string>& qwen2_special_tokens() {
+diff --git a/src/tokenizers/t5_unigram_tokenizer.cpp b/src/tokenizers/t5_unigram_tokenizer.cpp
+index 342dca1..e0a9f8b 100644
+--- a/src/tokenizers/t5_unigram_tokenizer.cpp
++++ b/src/tokenizers/t5_unigram_tokenizer.cpp
+@@ -57,7 +57,7 @@ void T5UniGramTokenizer::InitializePieces(const std::string& json_str) {
+         status_ = INVLIAD_JSON;
+         return;
+     }
+-    nlohmann::json model = data["model"];
++    const nlohmann::json& model = data["model"];
+     if (!model.contains("vocab")) {
+         status_ = INVLIAD_JSON;
+         return;
+@@ -76,12 +76,8 @@ void T5UniGramTokenizer::InitializePieces(const std::string& json_str) {
+             status_ = INVLIAD_JSON;
+             return;
+         }
+-        std::string piece = item[0];
+-        if (piece.empty()) {
+-            piece = "<empty_token>";
+-        }
+-        float score = item[1];
+-        piece_score_pairs.emplace_back(piece, score);
++        const auto& piece = item[0].get_ref<const std::string&>();
++        piece_score_pairs.emplace_back(piece.empty() ? "<empty_token>" : piece, item[1].get<float>());
+     }
+ }
+ 
