@@ -6,3 +6,7 @@ __pycache__/
 /assets/
 /loras/
 !docs/images/*.png
+*.pyc
+*.aria2
+outputs/
+anima/
